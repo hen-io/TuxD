@@ -11,6 +11,7 @@ _SOURCES = {
     "proxmox": ("guest_alerts", "guests", "Guests not running", "Alert"),
 }
 _DEFAULT_SOURCE = _SOURCES["tugboat"]
+_DEFAULT_LEVEL = {"tugboat": "error"}
 
 
 class StackAlertMixin:
@@ -43,7 +44,7 @@ class StackAlertMixin:
             for key, level in stacks.items():
                 if str(key) == str(name):
                     return self._stack_alert_norm(level)
-        return self._stack_alert_norm(cfg.get("default", "warning"))
+        return self._stack_alert_norm(cfg.get("default", _DEFAULT_LEVEL.get(source, "warning")))
 
     def forget_stack_alerts(self, source):
         self._stack_alert_selects.pop(source, None)

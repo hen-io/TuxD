@@ -278,8 +278,7 @@ class TugboatMixin:
         self._publish_tugboat_version(status)
         self._publish_tugboat_images(stacks)
         self.sync_stack_alerts("tugboat", {
-            name: str(info.get("health") or "") == "unhealthy"
-            or (str(info.get("health") or "") == "unknown" and bool(info.get("problems")))
+            name: str(info.get("health") or "") in ("unhealthy", "unknown")
             for name, info in stacks.items() if isinstance(info, dict)
         })
 

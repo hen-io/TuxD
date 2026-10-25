@@ -63,6 +63,9 @@ _REWRITES = [
     ("2026-10-21-language-quote", [
         (("device", "language"), "nb", 'nb"'),
     ]),
+    ("2026-10-25-tugboat-stack-error", [
+        (("tugboat", "stack_alerts", "default"), "error", "warning"),
+    ]),
 ]
 
 
