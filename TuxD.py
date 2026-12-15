@@ -13,6 +13,7 @@ import atexit
 import json
 import tempfile
 import tarfile
+import urllib.parse
 import urllib.request
 import ast
 import datetime
@@ -20,7 +21,7 @@ import re
 import collections
 import traceback
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 
 CONFIG_PATH = "tuxd.conf"
 LOG_FILE_PATH = "tuxd.log"
@@ -403,25 +404,11 @@ def _github_token():
 
 
 def _is_github_url(url: str) -> bool:
-    return "github.com" in url
-
-
-def _fetch_json(url: str, timeout: int):
-    sep = '&' if '?' in url else '?'
-    url = f"{url}{sep}_={int(time.time())}"
-    headers = {
-        "User-Agent": "TuxD-Updater",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-    }
-    if _is_github_url(url):
-        token = _github_token()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-    return json.loads(data.decode("utf-8-sig", errors="replace"))
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (parts.hostname or "").lower() == "api.github.com"
 
 
 def _fetch_text(url: str, timeout: int) -> str:
@@ -558,13 +545,26 @@ def _mark_auto_update_checked():
 def choose_update(release_channel="stable", force=False):
     if not force:
         if time.time() - _last_auto_update_check() < _AUTO_UPDATE_CHECK_MIN_INTERVAL:
-            return None, None, None, None
+            return _cached_update(release_channel)
         _mark_auto_update_checked()
     prefer_latest = _read_upgrade_info_flag("extra_deps")
     v, url, release_notes = find_newer_release_github(prefer_latest=prefer_latest, release_channel=release_channel)
-    if v and url and not is_version_recently_failed(v):
-        return v, "github", url, release_notes
-    return None, None, None, None
+    found = (v, "github", url, release_notes) if v and url and not is_version_recently_failed(v) else (None, None, None, None)
+    data = _db_read()
+    data["last_update_found"] = {"channel": release_channel, "result": list(found)}
+    _db_write(data)
+    return found
+
+
+def _cached_update(release_channel):
+    cached = _db_read().get("last_update_found") or {}
+    result = cached.get("result") if isinstance(cached, dict) else None
+    if cached.get("channel") != release_channel or not isinstance(result, list) or len(result) != 4:
+        return None, None, None, None
+    v = result[0]
+    if not v or channel_sort_key(v) <= channel_sort_key(VERSION) or is_version_recently_failed(v):
+        return None, None, None, None
+    return tuple(result)
 
 
 def _download_to_file(url: str, dest_path: Path, timeout: int):

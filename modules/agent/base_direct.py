@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import json
 import queue
+import secrets
 import ssl
 import sys
 import threading
@@ -119,8 +121,8 @@ class HADirectBase:
             )
 
         self._ha_url = url
-        self._api_key = ha_cfg.get("api_key", "")
         self._pairing_key = ha_cfg.get("pairing_key", "")
+        self._api_key = ha_cfg.get("api_key", "") or self._own_api_key()
         self._auth_key = self._api_key or self._pairing_key
         self._verify_ssl = bool(ha_cfg.get("verify_ssl", True))
         self._retry_delay = float(ha_cfg.get("retry_delay", 15))
@@ -130,9 +132,40 @@ class HADirectBase:
 
         got_result = self._connected_event.wait(timeout=15)
         if self._auth_error:
-            raise RuntimeError(f"Home Assistant rejected connection: {self._auth_error}")
+            raise RuntimeError(f"Home Assistant rejected connection: {self._auth_error}{self._approval_hint()}")
         if not got_result and self.tty_output:
             print(self._gray("Direct: still trying to reach Home Assistant, continuing in background..."))
+
+    def _own_api_key(self):
+        save = getattr(self, "save_api_key", None)
+        if not self._pairing_key or not callable(save):
+            return ""
+        key = secrets.token_hex(32)
+        try:
+            save(key)
+        except Exception as e:
+            self._log(f"Direct: could not save this agent's own key ({e}) - using the pairing key")
+            return ""
+        return key
+
+    def _hello(self, model):
+        hello = {
+            "type": "hello",
+            "auth": self._auth_key,
+            "device_id": self.config["device"]["name"],
+            "sw_version": self.version,
+            "model": model,
+        }
+        if self._pairing_key and self._auth_key != self._pairing_key:
+            hello["pairing_key"] = self._pairing_key
+        return hello
+
+    def _approval_hint(self):
+        if not self._pairing_key:
+            return ""
+        fingerprint = hashlib.sha256(self._auth_key.encode("utf-8")).hexdigest()[:8]
+        return (" - a new agent waits for approval in Home Assistant: TuxD, Configure, "
+                f"Review new devices (its key there: {fingerprint})")
 
     def _thread_main(self):
         try:
@@ -156,13 +189,7 @@ class HADirectBase:
             try:
                 async with websockets.connect(ws_url, ssl=ssl_ctx, open_timeout=10) as ws:
                     self._ws = ws
-                    await ws.send(json.dumps({
-                        "type": "hello",
-                        "auth": self._auth_key,
-                        "device_id": self.config["device"]["name"],
-                        "sw_version": self.version,
-                        "model": f"TuxD Linux Agent Version {self.version}",
-                    }))
+                    await ws.send(json.dumps(self._hello(f"TuxD Linux Agent Version {self.version}")))
 
                     ack_raw = await asyncio.wait_for(ws.recv(), timeout=10)
                     ack = json.loads(ack_raw)

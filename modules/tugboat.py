@@ -14,7 +14,10 @@ ACTIONS = {
     "Rollback": "--rollback",
     "Remove": "--remove",
     "Health Check": "--healthcheck",
+    "Delete backups": "--prune",
 }
+
+ONE_STACK_ACTIONS = ("--rollback", "--remove", "--prune")
 
 HOST_ACTIONS = {
     "Check images": (("--healthcheck", "--check-images"), False),
@@ -23,6 +26,7 @@ HOST_ACTIONS = {
     "Update TugBoat": (("--self-update",), True),
     "Soft reset": (("--soft-reset",), True),
     "Run fixes": (("--run-fixes",), True),
+    "Delete all backups": (("--prune", "--all", "--auto"), False),
 }
 
 DEFAULT_STATUS_FILES = (".TugBoat/tugboat.json", "TugBoat/tugboat.json", "tugboat.json")

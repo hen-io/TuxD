@@ -170,7 +170,7 @@ def full_repair(version=None, force=False):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             tar_path = td_path / "release.tar.gz"
-            req = urllib.request.Request(download_url, headers=_github_headers())
+            req = urllib.request.Request(download_url, headers={"User-Agent": "TuxD-Updater"})
             with _Spinner(f"Downloading {found_version or version or 'latest'} (github)"):
                 with urllib.request.urlopen(req, timeout=60) as resp, open(tar_path, "wb") as f:
                     shutil.copyfileobj(resp, f)

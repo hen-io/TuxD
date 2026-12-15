@@ -115,6 +115,16 @@ def inspect_containers(ids, docker_bin="docker"):
     except Exception:
         return {}
 
+    image_digests = {}
+    image_ids = sorted({str(i.get("Image") or "") for i in data if isinstance(i, dict)} - {""})
+    if image_ids:
+        try:
+            for image in json.loads(_run(base + ["image", "inspect"] + image_ids) or "[]"):
+                if isinstance(image, dict):
+                    image_digests[image.get("Id")] = image.get("RepoDigests") or []
+        except Exception:
+            pass
+
     result = {}
     for item in data:
         if not isinstance(item, dict):
@@ -143,7 +153,7 @@ def inspect_containers(ids, docker_bin="docker"):
             "oom_killed": bool(state.get("OOMKilled")),
             "restart_count": restart_count,
             "image_ref": config.get("Image") or "",
-            "repo_digests": item.get("RepoDigests") or [],
+            "repo_digests": image_digests.get(item.get("Image")) or [],
         }
 
     return result

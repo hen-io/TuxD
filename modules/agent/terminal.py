@@ -1,3 +1,4 @@
+import codecs
 import getpass
 import json
 import os
@@ -180,9 +181,7 @@ class TerminalMixin:
                 shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
+                bufsize=0,
                 cwd=os.path.expanduser("~"),
                 start_new_session=True,
             )
@@ -192,6 +191,10 @@ class TerminalMixin:
 
         start = time.monotonic()
         stop_reason = None
+        fd = proc.stdout.fileno()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        partial = ""
+        refused = False
         try:
             while True:
                 if self._stop_event.is_set():
@@ -203,17 +206,26 @@ class TerminalMixin:
                     stop_reason = f"stopped after {int(timeout)}s"
                     break
 
-                ready, _, _ = select.select([proc.stdout], [], [], 0.5)
+                ready, _, _ = select.select([fd], [], [], 0.5)
                 if not ready:
                     if proc.poll() is not None:
                         break
                     continue
 
-                line = proc.stdout.readline()
-                if line == "":
+                chunk = os.read(fd, 65536)
+                if not chunk:
                     break
-                if not on_line(line.rstrip("\n")):
+                *lines, partial = (partial + decoder.decode(chunk)).split("\n")
+                for line in lines:
+                    if not on_line(line.rstrip("\r")):
+                        refused = True
+                        break
+                if refused:
                     break
+            if not refused:
+                partial += decoder.decode(b"", final=True)
+                if partial:
+                    on_line(partial.rstrip("\r"))
         finally:
             if proc.poll() is None:
                 def _signal_group(sig):
@@ -272,12 +284,14 @@ class TerminalMixin:
 
             published = 0
             last_publish = 0.0
+            truncated = False
 
             def _on_line(line):
-                nonlocal published, last_publish
+                nonlocal published, last_publish, truncated
                 if self._stop_event.is_set():
                     return False
                 if published >= max_queue:
+                    truncated = True
                     return False
                 wait_left = post_interval - (time.monotonic() - last_publish)
                 if wait_left > 0:
@@ -291,6 +305,9 @@ class TerminalMixin:
             try:
                 with self.busy(f"terminal: {cmd}"):
                     self._stream_cmd(cmd, _on_line, max_runtime)
+                if truncated and self._terminal_output_enabled():
+                    self.publish(self.terminal_output_topic,
+                                 f"[stopped after {max_queue} lines - terminal_output.max_queue]")
             except Exception as e:
                 if self._terminal_output_enabled():
                     self.publish(self.terminal_output_topic, f"[failed: {e}]")

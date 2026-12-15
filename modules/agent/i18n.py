@@ -52,6 +52,8 @@ _NB = {
     "Check for TugBoat update": "Se etter TugBoat-oppdatering",
     "Soft reset": "Myk tilbakestilling",
     "Run fixes": "Kjør fikser",
+    "Delete backups": "Slett sikkerhetskopier",
+    "Delete all backups": "Slett alle sikkerhetskopier",
     "TugBoat Action": "TugBoat-handling",
     "TugBoat Execute": "TugBoat utfør",
     "TugBoat enabled": "TugBoat aktivert",

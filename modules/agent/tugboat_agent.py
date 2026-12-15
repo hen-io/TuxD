@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from .shared import slugify as _slug
-from modules.tugboat import ACTIONS, HOST_ACTIONS, list_backups, read_status, run_command, stack_names, status_file_path
+from modules.tugboat import ACTIONS, HOST_ACTIONS, ONE_STACK_ACTIONS, list_backups, read_status, run_command, stack_names, status_file_path
 
 LOCAL_ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp",
                     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}
@@ -509,6 +509,8 @@ class TugboatMixin:
                                 extra=args[1:], on_line=on_line, auto=False)
                     if check_after:
                         run_command(self._tugboat_python_bin, self._tugboat_path, "--healthcheck", None, auto=False)
+                if "--prune" in args and self._tugboat_selected_stack in self._tugboat_known_stacks:
+                    self._refresh_tugboat_backups(self._tugboat_selected_stack)
                 status = read_status(self._tugboat_path)
                 if status:
                     self._publish_tugboat_status(status)
@@ -552,7 +554,7 @@ class TugboatMixin:
             return
         extra = ()
         flag = self._tugboat_actions.get(self._tugboat_selected_action)
-        if flag in ("--rollback", "--remove") and self._tugboat_selected_stack not in self._tugboat_known_stacks:
+        if flag in ONE_STACK_ACTIONS and self._tugboat_selected_stack not in self._tugboat_known_stacks:
             return
         if flag == "--rollback" and self._tugboat_selected_backup != self._tugboat_backup_default:
             extra = ("--to", self._tugboat_selected_backup)
@@ -567,6 +569,9 @@ class TugboatMixin:
     def _run_tugboat_action(self, stack, action, reset_selects=True, extra=()):
         flag = self._tugboat_actions.get(action)
         targets = list(self._tugboat_known_stacks) if stack == self._tugboat_all_stacks else [stack]
+        if flag in ONE_STACK_ACTIONS and stack == self._tugboat_all_stacks:
+            self._tugboat_running = False
+            return
         show = self._terminal_output_enabled()
 
         def on_line(line):
@@ -580,7 +585,10 @@ class TugboatMixin:
                         self.publish(self.terminal_output_topic, f'{time.strftime("%H:%M:%S")}: TugBoat {action} {target}')
                     run_command(self._tugboat_python_bin, self._tugboat_path, flag, target, extra=extra,
                                 on_line=on_line if show else None)
-                    if flag != "--healthcheck":
+                    if flag == "--prune":
+                        if not reset_selects and target == self._tugboat_selected_stack:
+                            self._refresh_tugboat_backups(target)
+                    elif flag != "--healthcheck":
                         run_command(self._tugboat_python_bin, self._tugboat_path, "--healthcheck", target)
             status = read_status(self._tugboat_path)
             if status:

@@ -129,6 +129,10 @@ class ConfigAgentMixin:
             write_config(_CONFIG_FILE, cfg)
             self._config_own_write_mtime = os.path.getmtime(_CONFIG_FILE)
 
+    def save_api_key(self, key):
+        self.edit_config(lambda cfg: cfg.setdefault("home-assistant", {}).__setitem__("api_key", key))
+        self.config.setdefault("home-assistant", {})["api_key"] = key
+
     def _set_password_hash(self, password_hash):
         if password_hash and not is_password_hash(password_hash):
             raise ValueError("Not a password hash")
@@ -189,13 +193,15 @@ class ConfigAgentMixin:
         last_extra_mtime = _mtime(extra_config_path) if extra_config_path else None
 
         while not self._stop_event.wait(timeout=5.0):
-            mtime = _mtime(_CONFIG_FILE)
+            with _CONFIG_LOCK:
+                mtime = _mtime(_CONFIG_FILE)
+                own_mtime = getattr(self, "_config_own_write_mtime", None)
             extra_mtime = _mtime(extra_config_path) if extra_config_path else None
 
             changed_path = None
             if (
                 mtime is not None and last_mtime is not None and mtime != last_mtime
-                and mtime != getattr(self, "_config_own_write_mtime", None)
+                and mtime != own_mtime
             ):
                 changed_path = _CONFIG_FILE
             elif (

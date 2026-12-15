@@ -26,8 +26,8 @@ home-assistant:
   verify_ssl: true
   # Shared pairing key from the TuxD integration, for a device not yet approved.
   pairing_key: ""
-  # This device's own key, issued when it is approved. Used instead of
-  # pairing_key when set.
+  # This device's own key: made and filled in by the agent when it first
+  # connects with the pairing key. Used instead of pairing_key when set.
   api_key: ""
   retry_delay: 15
   # Allow a plain http:// url (no encryption).

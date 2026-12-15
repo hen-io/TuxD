@@ -6,9 +6,11 @@ _ICONS = {"Update": "mdi:update", "Start": "mdi:play", "Stop": "mdi:stop", "Rest
           "Remove": "mdi:delete-outline", "Health Check": "mdi:heart-pulse",
           "Check images": "mdi:image-search-outline", "Update outdated stacks": "mdi:update",
           "Check for TugBoat update": "mdi:cloud-search-outline", "Update TugBoat": "mdi:ferry",
-          "Soft reset": "mdi:backup-restore", "Run fixes": "mdi:wrench-outline"}
+          "Soft reset": "mdi:backup-restore", "Run fixes": "mdi:wrench-outline",
+          "Delete backups": "mdi:delete-sweep-outline", "Delete all backups": "mdi:delete-sweep"}
 _SKIP = {"Rollback"}
-_CONFIRM = {"Stop", "Remove", "Update", "Update outdated stacks", "Update TugBoat", "Soft reset", "Run fixes"}
+_CONFIRM = {"Stop", "Remove", "Update", "Update outdated stacks", "Update TugBoat", "Soft reset", "Run fixes",
+            "Delete backups", "Delete all backups"}
 _HOST_IDS = {"Update TugBoat": "self_update"}
 
 
