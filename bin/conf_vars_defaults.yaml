@@ -54,7 +54,6 @@ device:
   language: "nb"
   tty_output: false
   refresh_entities: 300
-  sampling_interval: 1
   log_to_file: false
   log_level: "error"
   # Write logs/crashreport_<timestamp>.log when the agent crashes.

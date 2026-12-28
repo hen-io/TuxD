@@ -212,7 +212,7 @@ class _Lock:
         self.fd = None
 
     def __enter__(self):
-        self.fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        self.fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         deadline = time.monotonic() + self.wait
         while True:
             try:

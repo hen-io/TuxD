@@ -4,6 +4,8 @@ import re
 import yaml
 from pathlib import Path
 
+from modules.files import write_atomic
+
 _SEP_BAR = '#' * 33
 
 
@@ -22,9 +24,11 @@ def _read_meta(config_path: str) -> dict:
 
 def _write_meta(config_path: str, **values):
     data = _read_meta(config_path)
+    if all(data.get(k) == v for k, v in values.items()):
+        return
     data.update(values)
     try:
-        Path(config_path).with_suffix('.ksync').write_text(json.dumps(data), encoding='utf-8')
+        write_atomic(Path(config_path).with_suffix('.ksync'), json.dumps(data))
     except Exception:
         pass
 
@@ -39,6 +43,7 @@ def _write_samples_hash(config_path: str, hash_val: str):
 
 _RETIRED = [
     ("tugboat", "update_interval"),
+    ("device", "sampling_interval"),
 ]
 
 
@@ -505,15 +510,16 @@ def sync_config(config_path: str, conf_vars_path: str, item_defaults_path: str =
     body = yaml.dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False)
     body = _inject_option_comments(body, option_comments)
     body = _inject_separators_and_samples(body, set(config.keys()), section_labels, section_samples)
-    config_file.write_text(header + body, encoding='utf-8')
-    _make_private(config_file)
+    write_atomic(config_file, header + body, private=True)
     _write_samples_hash(config_path, current_hash)
     return True
 
 
 def write_config(config_path: str, config: dict) -> None:
-    Path(config_path).write_text(
-        yaml.dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False), encoding='utf-8')
+    config_file = Path(config_path)
+    header = _extract_header_comments(config_file.read_text(encoding='utf-8')) if config_file.exists() else ''
+    body = yaml.dump(config, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    write_atomic(config_file, header + body, private=True)
     bin_dir = Path(__file__).resolve().parent.parent / 'bin'
     sync_config(config_path, str(bin_dir / 'conf_vars_defaults.yaml'), str(bin_dir / 'conf_object_defaults.yaml'))
     _make_private(Path(config_path))

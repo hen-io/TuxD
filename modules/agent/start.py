@@ -28,6 +28,7 @@ from .select_agent import SelectMixin
 from .default_entities_agent import DefaultEntitiesMixin
 from .system_status_agent import SystemStatusMixin
 from .integrations_agent import IntegrationsMixin
+from .update_check_agent import UpdateCheckMixin
 
 
 class TuxDAgentMixin(
@@ -53,6 +54,7 @@ class TuxDAgentMixin(
     StackAlertMixin,
     SystemStatusMixin,
     IntegrationsMixin,
+    UpdateCheckMixin,
 ):
     def __init__(self, config, version, log_file=None, log_level="all", update_status="Up to date",
                  update_checker=None, update_applier=None):
@@ -78,6 +80,7 @@ class TuxDAgentMixin(
         self.init_tugboat()
         self.init_host_update()
         self.init_self_update()
+        self.init_update_check()
         self.init_lag_monitor()
         self.init_tasks()
         self.init_selects()
@@ -228,18 +231,22 @@ class TuxDAgentMixin(
             self.register_tugboat,
             self.register_host_update,
             self.register_self_update,
+            self.register_update_check,
             self.register_lag_monitor,
             self.register_lm_sensors,
             self.register_selects,
             self.register_system_status,
             self.register_integrations,
         )
+        complete = True
         for registrar in registrars:
             try:
                 registrar()
             except Exception as e:
+                complete = False
                 if self.tty_output:
                     print(self._gray(f"{registrar.__name__} failed: {e!r}"))
+        return complete
 
     def discovery_refresh_loop(self):
         while not self._stop_event.is_set():
@@ -321,6 +328,14 @@ class TuxDAgentMixin(
             self.handle_tugboat_self_update()
             return
 
+        if topic == f"{self.base_topic}/tugboat/check_updates/set":
+            self.handle_tugboat_check_updates()
+            return
+
+        if topic == f"{self.base_topic}/check_updates/set":
+            self.handle_check_all_updates()
+            return
+
         if topic.startswith(f"{self.base_topic}/tugboat/image/") and topic.endswith("/set"):
             self.handle_tugboat_image_install(topic)
             return
@@ -367,6 +382,7 @@ class TuxDAgentMixin(
         self.client.subscribe(f"{self.base_topic}/docker/update/+/set")
         self.client.subscribe(f"{self.base_topic}/tugboat/+/set")
         self.client.subscribe(f"{self.base_topic}/tugboat/image/+/set")
+        self.client.subscribe(f"{self.base_topic}/check_updates/set")
         self.client.subscribe(f"{self.base_topic}/host_update/set")
         self.client.subscribe(f"{self.base_topic}/host_update/check/set")
         self.client.subscribe(f"{self.base_topic}/self_update/set")

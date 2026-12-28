@@ -194,6 +194,15 @@ class TugboatMixin:
             "entity_category": "config",
             "default_entity_id": f"button.{self.device_slug}_tugboat_execute",
         }), retain=True)
+        self.publish(self._discovery_topic("button", "tugboat_check_updates"), json.dumps({
+            "name": self.tr("Check for TugBoat Updates"),
+            "command_topic": f"{self.base_topic}/tugboat/check_updates/set",
+            "unique_id": f"{self.config['device']['name']}_tugboat_check_updates",
+            "device": self.device_info,
+            "icon": "mdi:cloud-search-outline",
+            "entity_category": "diagnostic",
+            "default_entity_id": f"button.{self.device_slug}_tugboat_check_updates",
+        }), retain=True)
 
     def _rollback_label(self):
         return next((label for label, flag in self._tugboat_actions.items() if flag == "--rollback"), "")
@@ -488,8 +497,11 @@ class TugboatMixin:
     def handle_tugboat_self_update(self, wait=False):
         return self.run_tugboat_host_action("Update TugBoat", wait)
 
+    def handle_tugboat_check_updates(self, wait=False):
+        return self.run_tugboat_host_action("Check for updates", wait)
+
     def run_tugboat_host_action(self, label, wait=False):
-        args, check_after = HOST_ACTIONS[label]
+        runs = HOST_ACTIONS[label]
         if not self._tugboat_active() or not self._tugboat_claim():
             return False
         self_update = label == "Update TugBoat"
@@ -505,11 +517,11 @@ class TugboatMixin:
                 with self.busy(f"tugboat: {name}"):
                     if show:
                         self.publish(self.terminal_output_topic, f'{time.strftime("%H:%M:%S")}: TugBoat {name}')
-                    run_command(self._tugboat_python_bin, self._tugboat_path, args[0], None,
-                                extra=args[1:], on_line=on_line, auto=False)
-                    if check_after:
-                        run_command(self._tugboat_python_bin, self._tugboat_path, "--healthcheck", None, auto=False)
-                if "--prune" in args and self._tugboat_selected_stack in self._tugboat_known_stacks:
+                    for i, args in enumerate(runs):
+                        quiet = i > 0 and args == ("--healthcheck",)
+                        run_command(self._tugboat_python_bin, self._tugboat_path, args[0], None,
+                                    extra=args[1:], on_line=None if quiet else on_line, auto=False)
+                if "--prune" in runs[0] and self._tugboat_selected_stack in self._tugboat_known_stacks:
                     self._refresh_tugboat_backups(self._tugboat_selected_stack)
                 status = read_status(self._tugboat_path)
                 if status:
@@ -607,8 +619,13 @@ class TugboatMixin:
             self._tugboat_running = False
 
     def tugboat_loop(self):
-        if not self._tugboat_active():
-            return
+        waited = False
+        while not self._tugboat_active():
+            waited = True
+            if not self._tugboat_path or self._stop_event.wait(timeout=60):
+                return
+        if waited:
+            self.register_tugboat()
         last_sig = None
         last_read = 0.0
         path = ""

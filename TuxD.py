@@ -13,6 +13,8 @@ import atexit
 import json
 import tempfile
 import tarfile
+import http.client
+import urllib.error
 import urllib.parse
 import urllib.request
 import ast
@@ -21,15 +23,17 @@ import re
 import collections
 import traceback
 
-VERSION = "1.8.4"
+from modules.files import DB, RotatingLog
+
+VERSION = "1.8.5"
 
 CONFIG_PATH = "tuxd.conf"
 LOG_FILE_PATH = "tuxd.log"
 
 UPDATE_STATUS_FILE = "update_status.log"
 
-GITHUB_TIMEOUT = 1
-DOWNLOAD_TIMEOUT = 5
+GITHUB_TIMEOUT = 5
+DOWNLOAD_TIMEOUT = 20
 
 GITHUB_REPO = "hen-io/TuxD"
 
@@ -57,30 +61,13 @@ ESC = "\033["
 
 _TTY_ENABLED = False
 _LOG_FILE = None
-_LOG_ROTATE_THREAD = None
 _CLEANUP_DONE = False
 _STATUS = None
 _AGENT = None
 _SHUTDOWN_REQUESTED = False
 
 
-def _log_rotate_loop():
-    global _LOG_FILE
-    while True:
-        time.sleep(300)
-        if _LOG_FILE is not None:
-            try:
-                _LOG_FILE.close()
-            except Exception:
-                pass
-            try:
-                _LOG_FILE = open(LOG_FILE_PATH, "w", encoding="utf-8", buffering=1)
-            except Exception:
-                _LOG_FILE = None
-
-
 def log_write(text: str):
-    global _LOG_FILE
     _remember_output(f"{text}\n")
     if _LOG_FILE is not None:
         try:
@@ -94,6 +81,7 @@ def log_write(text: str):
 
 CRASH_REPORT_DIR = "logs"
 _CRASH_REPORT_MAX_PER_RUN = 10
+_CRASH_REPORTS_KEPT = 20
 _RECENT_OUTPUT = collections.deque(maxlen=500)
 _RECENT_OUTPUT_LOCK = threading.RLock()
 _RECENT_PARTIAL = {"text": ""}
@@ -145,6 +133,9 @@ def _write_crash_report(where, exc_type, exc, tb):
             f.write("".join(traceback.format_exception(exc_type, exc, tb)))
             f.write(f"\nLatest output ({len(recent)} lines):\n")
             f.write("\n".join(recent) + "\n\n")
+        reports = sorted(Path(CRASH_REPORT_DIR).glob("crashreport_*.log"), key=lambda p: p.stat().st_mtime)
+        for old in reports[:-_CRASH_REPORTS_KEPT]:
+            old.unlink()
     except Exception:
         pass
 
@@ -432,6 +423,10 @@ def _fetch_text(url: str, timeout: int) -> str:
 _VERSION_ASSIGN_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 
+class UpdateCheckFailed(Exception):
+    pass
+
+
 def find_newer_release_github(prefer_latest=False, release_channel="stable"):
     if not GITHUB_REPO:
         return None, None, None
@@ -442,7 +437,7 @@ def find_newer_release_github(prefer_latest=False, release_channel="stable"):
         text = _fetch_text(raw_url, timeout=GITHUB_TIMEOUT)
     except Exception as e:
         log_write(f"GitHub update check failed ({raw_url}): {e}")
-        return None, None, None
+        raise UpdateCheckFailed(str(e)) from e
 
     m = _VERSION_ASSIGN_RE.search(text)
     if not m:
@@ -453,31 +448,19 @@ def find_newer_release_github(prefer_latest=False, release_channel="stable"):
         return None, None, None
     if channel_sort_key(remote_version) <= channel_sort_key(VERSION):
         return None, None, None
-    if is_version_recently_failed(remote_version):
-        return None, None, None
 
     download_url = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/{branch}.tar.gz"
     release_notes = {"summary": "", "url": f"https://github.com/{GITHUB_REPO}/commits/{branch}"}
     return remote_version, download_url, release_notes
 
 
-_DB_FILE = "database.json"
-
-
 def _db_read() -> dict:
-    try:
-        with open(_DB_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-    except Exception:
-        return {}
+    return DB.read()
 
 
-def _db_write(data: dict):
+def _db_update(change):
     try:
-        with open(_DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        DB.update(change)
     except Exception:
         pass
 
@@ -502,28 +485,16 @@ def _read_update_status() -> str:
 
 
 def is_version_recently_failed(version: str) -> bool:
-    ts = _db_read().get("failed_updates", {}).get(str(version), 0)
-    return bool(ts) and (time.time() - ts) < FAILED_UPDATE_RETRY_SECONDS
+    ts = (_db_read().get("failed_updates") or {}).get(str(version), 0)
+    return bool(ts) and 0 <= time.time() - ts < FAILED_UPDATE_RETRY_SECONDS
 
 
 def mark_version_failed(version: str):
-    data = _db_read()
-    data.setdefault("failed_updates", {})[str(version)] = time.time()
-    _db_write(data)
+    _db_update(lambda data: data.__setitem__("failed_updates", {str(version): time.time()}))
 
 
 def clear_version_failed(version: str):
-    data = _db_read()
-    if str(version) in data.get("failed_updates", {}):
-        del data["failed_updates"][str(version)]
-        _db_write(data)
-
-
-def clear_all_failed_markers():
-    data = _db_read()
-    if "failed_updates" in data:
-        data["failed_updates"] = {}
-        _db_write(data)
+    _db_update(lambda data: (data.get("failed_updates") or {}).pop(str(version), None))
 
 
 _AUTO_UPDATE_CHECK_MIN_INTERVAL = 60
@@ -537,9 +508,13 @@ def _last_auto_update_check() -> float:
 
 
 def _mark_auto_update_checked():
-    data = _db_read()
-    data["last_auto_update_check"] = time.time()
-    _db_write(data)
+    _db_update(lambda data: data.__setitem__("last_auto_update_check", time.time()))
+
+
+def _found_update(v, url, release_notes):
+    if not v or not url:
+        return None, None, None, None
+    return v, "github", url, dict(release_notes or {}, failed_recently=is_version_recently_failed(v))
 
 
 def choose_update(release_channel="stable", force=False):
@@ -548,11 +523,12 @@ def choose_update(release_channel="stable", force=False):
             return _cached_update(release_channel)
         _mark_auto_update_checked()
     prefer_latest = _read_upgrade_info_flag("extra_deps")
-    v, url, release_notes = find_newer_release_github(prefer_latest=prefer_latest, release_channel=release_channel)
-    found = (v, "github", url, release_notes) if v and url and not is_version_recently_failed(v) else (None, None, None, None)
-    data = _db_read()
-    data["last_update_found"] = {"channel": release_channel, "result": list(found)}
-    _db_write(data)
+    try:
+        v, url, release_notes = find_newer_release_github(prefer_latest=prefer_latest, release_channel=release_channel)
+    except UpdateCheckFailed:
+        return _cached_update(release_channel)
+    found = _found_update(v, url, release_notes)
+    _db_update(lambda data: data.__setitem__("last_update_found", {"channel": release_channel, "result": list(found)}))
     return found
 
 
@@ -561,17 +537,23 @@ def _cached_update(release_channel):
     result = cached.get("result") if isinstance(cached, dict) else None
     if cached.get("channel") != release_channel or not isinstance(result, list) or len(result) != 4:
         return None, None, None, None
-    v = result[0]
-    if not v or channel_sort_key(v) <= channel_sort_key(VERSION) or is_version_recently_failed(v):
+    v, _source, url, release_notes = result
+    if not v or channel_sort_key(v) <= channel_sort_key(VERSION):
         return None, None, None, None
-    return tuple(result)
+    return _found_update(v, url, release_notes)
 
 
 def _download_to_file(url: str, dest_path: Path, timeout: int):
-    headers = {"User-Agent": "TuxD-Updater"}
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as f:
-        shutil.copyfileobj(resp, f)
+    if urllib.parse.urlsplit(url).scheme not in ("https", "http"):
+        raise RuntimeError(f"Not a web address: {url}")
+    req = urllib.request.Request(url, headers={"User-Agent": "TuxD-Updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as f:
+            shutil.copyfileobj(resp, f)
+    except urllib.error.URLError:
+        raise
+    except (OSError, http.client.HTTPException) as e:
+        raise urllib.error.URLError(e) from e
 
 
 def _extract_tar(tar_path: Path, dest_dir: Path):
@@ -1204,7 +1186,7 @@ class TopStatus:
 
 
 def _cleanup_terminal():
-    global _LOG_FILE, _LOG_ROTATE_THREAD, _CLEANUP_DONE, _STATUS, _AGENT
+    global _LOG_FILE, _CLEANUP_DONE, _STATUS, _AGENT
     if _CLEANUP_DONE:
         return
     _CLEANUP_DONE = True
@@ -1244,18 +1226,8 @@ def _cleanup_terminal():
         except Exception:
             pass
         _LOG_FILE = None
-    if _LOG_ROTATE_THREAD is not None:
-        try:
-            _LOG_ROTATE_THREAD.join(timeout=1)
-        except Exception:
-            pass
 
-    try:
-        _data = _db_read()
-        _data["process_status"] = "Clean shutdown"
-        _db_write(_data)
-    except Exception:
-        pass
+    _db_update(lambda data: data.__setitem__("process_status", "Clean shutdown"))
 
 
 def _signal_handler(signum, frame):
@@ -1287,19 +1259,11 @@ def _migrate_legacy_config_name():
 
 
 def main():
-    global _TTY_ENABLED, _LOG_FILE, _LOG_ROTATE_THREAD, _STATUS, _AGENT
+    global _TTY_ENABLED, _LOG_FILE, _STATUS, _AGENT
 
     _migrate_legacy_config_name()
 
-    _db = _db_read()
-    _last_status = _db.get("process_status")
-    if _last_status is not None and _last_status != "Clean shutdown":
-        _db = {k: _db[k] for k in ("last_auto_update_check",) if k in _db}
-
-    _db["process_status"] = "running"
-    _db_write(_db)
-
-    clear_all_failed_markers()
+    _db_update(lambda data: data.__setitem__("process_status", "running"))
 
     try:
         from modules.config_sync import sync_config
@@ -1346,9 +1310,7 @@ def main():
 
     if log_to_file:
         try:
-            _LOG_FILE = open(LOG_FILE_PATH, "w", encoding="utf-8", buffering=1)
-            _LOG_ROTATE_THREAD = threading.Thread(target=_log_rotate_loop, daemon=True)
-            _LOG_ROTATE_THREAD.start()
+            _LOG_FILE = RotatingLog(LOG_FILE_PATH)
         except Exception:
             _LOG_FILE = None
 
@@ -1394,7 +1356,10 @@ def main():
             if enabled:
                 status.write(c("Update check skipped (checked recently).", WHITE, DIM))
                 time.sleep(.3)
-        if new_version and src_type and src_val:
+        if new_version and (_release_notes or {}).get("failed_recently"):
+            _write_update_status("Update failed")
+            log_write(f"Update {new_version} failed recently - not trying again yet.")
+        elif new_version and src_type and src_val:
             if enabled:
                 prompt_row = status.next_row() + 1
                 term_move(True, prompt_row, 1)

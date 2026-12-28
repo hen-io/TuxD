@@ -1,23 +1,22 @@
-import time
 import datetime
 import threading
 
-from .shared import run_cmd
+from .shared import number, run_every, stream_cmd
 
 
 class TasksMixin:
     def init_tasks(self):
-        self._tasks_cfg = self.config.get("tasks", []) or []
+        self._tasks_cfg = [t for t in self.config.get("tasks") or []
+                           if isinstance(t, dict) and str(t.get("cmd") or "").strip()]
 
     def _run_task(self, cmd, write_to_terminal=True):
         with self.busy(f"task: {cmd}"):
-            output = run_cmd(cmd)
-        if write_to_terminal and self._terminal_output_enabled() and output:
-            for line in output.split("\n"):
-                if line:
-                    self.publish(self.terminal_output_topic, line)
+            if write_to_terminal:
+                self.run_to_terminal(cmd)
+            else:
+                stream_cmd(cmd)
 
-    def _log_task(self, cmd, write_to_terminal=True, log_on_run=True):
+    def _log_task(self, cmd, log_on_run=True):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         msg = f'{ts}: Task "{cmd}" started!'
         if log_on_run and self._terminal_output_enabled():
@@ -33,26 +32,19 @@ class TasksMixin:
                 pass
 
     def tasks_loop(self):
-        if not self._tasks_cfg:
-            return
+        run_every(self._stop_event, [
+            (number(task.get("update_interval"), 3600), self._task_starter(task)) for task in self._tasks_cfg
+        ])
 
-        last_run = [0.0] * len(self._tasks_cfg)
+    def _task_starter(self, task):
+        cmd = str(task["cmd"]).strip()
+        running = []
 
-        while not self._stop_event.is_set():
-            now = time.time()
-
-            for i, task in enumerate(self._tasks_cfg):
-                if self._stop_event.is_set():
-                    return
-                cmd = (task.get("cmd") or "").strip()
-                interval = task.get("update_interval", 3600)
-                write_to_terminal = bool(task.get("write_to_terminal", True))
-                log_on_run = bool(task.get("log_on_run", True))
-                if not cmd:
-                    continue
-                if now - last_run[i] >= interval:
-                    last_run[i] = now
-                    self._log_task(cmd, write_to_terminal, log_on_run)
-                    threading.Thread(target=self._run_task, args=(cmd, write_to_terminal), daemon=True).start()
-
-            self._stop_event.wait(timeout=10)
+        def start():
+            if running and running[0].is_alive():
+                return
+            self._log_task(cmd, bool(task.get("log_on_run", True)))
+            running[:] = [threading.Thread(
+                target=self._run_task, args=(cmd, bool(task.get("write_to_terminal", True))), daemon=True)]
+            running[0].start()
+        return start

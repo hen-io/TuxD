@@ -14,6 +14,7 @@ class CoreIntegration(Integration):
         actions = [
             Action("refresh", "Refresh sensors", "mdi:sync"),
             Action("restart_agent", "Restart agent", "mdi:cog-refresh", confirm=True),
+            Action("check_all_updates", "Check for all updates", "mdi:cloud-refresh"),
             Action("check_agent_update", "Check for agent updates", "mdi:cloud-refresh"),
         ]
         host_update = self._host_update()
@@ -39,6 +40,9 @@ class CoreIntegration(Integration):
             agent.handle_force_poll_message()
         elif action_id == "restart_agent":
             agent.handle_restart_message()
+        elif action_id == "check_all_updates":
+            if not agent.handle_check_all_updates():
+                raise RuntimeError("An update check is already running")
         elif action_id == "check_agent_update":
             agent.handle_self_update_check()
         elif action_id == "check_host_updates":

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import queue
+import random
 import secrets
 import ssl
 import sys
@@ -17,6 +18,10 @@ except ImportError:
 
 
 _MAX_TEXT = 4000
+_MAX_MESSAGE = 240 * 1024
+_RESEND_SECONDS = 300
+_RESTART_AFTER = 600
+
 
 class _FakeMqttClient:
     def __init__(self, backend):
@@ -41,7 +46,7 @@ class _IncomingMsg:
 class HADirectBase:
 
     _HEARTBEAT_INTERVAL = 5.0
-    _HEARTBEAT_TIMEOUT = 10.0
+    _HEARTBEAT_TIMEOUT = 30.0
 
     def __init__(self, config, version, log_file=None, log_level="all"):
         if websockets is None:
@@ -89,6 +94,10 @@ class HADirectBase:
         self._connected_event = threading.Event()
         self._auth_error = None
         self._last_activity = 0.0
+        self._max_message = _MAX_MESSAGE
+        self._too_large = set()
+        self._sent_states = {}
+        self._discovery_lock = threading.Lock()
 
     def _log(self, msg):
         print(self._gray(msg) if self._use_color else msg)
@@ -155,6 +164,7 @@ class HADirectBase:
             "device_id": self.config["device"]["name"],
             "sw_version": self.version,
             "model": model,
+            "features": ["discovery_done"],
         }
         if self._pairing_key and self._auth_key != self._pairing_key:
             hello["pairing_key"] = self._pairing_key
@@ -171,8 +181,10 @@ class HADirectBase:
         try:
             asyncio.run(self._run())
         except Exception as e:
-            if self.tty_output:
-                print(self._gray(f"Direct: connection thread ended: {e!r}"))
+            self._log(f"Direct: connection thread ended: {e!r}")
+            self._connected_event.set()
+            if not self._stop_event.wait(timeout=self._retry_delay):
+                self._hard_restart()
 
     async def _run(self):
         self._loop = asyncio.get_running_loop()
@@ -185,76 +197,115 @@ class HADirectBase:
                 ssl_ctx.check_hostname = False
                 ssl_ctx.verify_mode = ssl.CERT_NONE
 
+        connected_before = False
+        down_since = time.monotonic()
         while not self._stop_event.is_set():
+            connected_at = None
             try:
-                async with websockets.connect(ws_url, ssl=ssl_ctx, open_timeout=10) as ws:
-                    self._ws = ws
+                async with websockets.connect(
+                    ws_url, ssl=ssl_ctx, open_timeout=10, compression=None, max_size=4 * 1024 * 1024,
+                ) as ws:
                     await ws.send(json.dumps(self._hello(f"TuxD Linux Agent Version {self.version}")))
 
-                    ack_raw = await asyncio.wait_for(ws.recv(), timeout=10)
-                    ack = json.loads(ack_raw)
+                    ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
                     if ack.get("type") == "error":
-                        self._auth_error = ack.get("message", "unknown error")
-                        self._connected_event.set()
-                        return
+                        message = ack.get("message", "unknown error")
+                        if not connected_before:
+                            self._auth_error = message
+                            self._connected_event.set()
+                            return
+                        raise ConnectionError(f"Home Assistant rejected connection: {message}{self._approval_hint()}")
+
                     self._auth_error = None
                     self._broker_lost = False
-
-                    self.refresh_discovery()
-                    self._resend_all_state()
-                    self._connected_event.set()
-                    self._last_activity = time.monotonic()
+                    self._max_message = int(ack.get("max_message") or _MAX_MESSAGE)
+                    self.terminal_feed = bool(ack.get("terminal_feed"))
+                    self._last_activity = connected_at = time.monotonic()
+                    self._sent_states.clear()
+                    self._ws = ws
                     self._log("Direct: connected to Home Assistant")
 
-                    heartbeat_task = asyncio.create_task(self._heartbeat_watchdog())
+                    tasks = [
+                        asyncio.create_task(self._announce(ws)),
+                        asyncio.create_task(self._heartbeat_watchdog(ws)),
+                    ]
                     try:
                         async for raw in ws:
                             self._last_activity = time.monotonic()
                             self._handle_incoming(raw)
                     finally:
-                        heartbeat_task.cancel()
-                        try:
-                            await heartbeat_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
+                        self._ws = None
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                reason = "connection closed"
             except Exception as e:
-                self._log(f"Direct: connection error: {e!r}")
-                self._ws = None
-                self._broker_lost = True
-                self._connected_event.set()
-                try:
-                    self.close_all_tty_sessions()
-                except Exception:
-                    pass
-                if self._stop_event.is_set():
-                    break
-                await asyncio.sleep(self._retry_delay)
-                if self._stop_event.is_set():
-                    break
-                self._log(f"Direct: still disconnected after {self._retry_delay:.0f}s - restarting...")
-                self._hard_restart()
+                reason = f"connection error: {e!r}"
 
-    async def _heartbeat_watchdog(self):
-        try:
-            while True:
-                await asyncio.sleep(self._HEARTBEAT_INTERVAL)
-                if self._ws is None:
-                    return
+            self._ws = None
+            self._broker_lost = True
+            self._connected_event.set()
+            self._connection_ended()
+            if self._stop_event.is_set():
+                break
+            now = time.monotonic()
+            if connected_at is not None:
+                connected_before = True
+                down_since = now
+            elif now - down_since > _RESTART_AFTER:
+                self._log(f"Direct: still disconnected after {_RESTART_AFTER // 60} minutes - restarting...")
+                self._hard_restart()
+            if connected_at is not None and now - connected_at > 60:
+                delay = random.uniform(1.0, 4.0)
+            else:
+                delay = self._retry_delay + random.uniform(0.0, 2.0)
+            self._log(f"Direct: {reason} - trying again in {delay:.0f}s")
+            await asyncio.sleep(delay)
+
+    async def _announce(self, ws):
+        loop = asyncio.get_running_loop()
+        done = asyncio.Event()
+        complete = False
+
+        def work():
+            nonlocal complete
+            try:
+                with self._discovery_lock:
+                    complete = self.refresh_discovery() is not False
+            except Exception as e:
+                self._log(f"Direct: discovery failed: {e!r}")
+            finally:
                 try:
-                    await self._ws.send(json.dumps({"type": "ping"}))
-                except Exception:
-                    return
-                idle = time.monotonic() - self._last_activity
-                if idle > self._HEARTBEAT_TIMEOUT:
-                    self._log(
-                        f"Direct: no response from Home Assistant for over "
-                        f"{self._HEARTBEAT_TIMEOUT:.0f}s (connection looked open but "
-                        f"was not) - restarting..."
-                    )
-                    self._hard_restart()
-                    return
-        except asyncio.CancelledError:
+                    loop.call_soon_threadsafe(done.set)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=work, daemon=True).start()
+        await done.wait()
+        if self._ws is ws:
+            self._resend_all_state()
+            self._send_nowait({"type": "discovery_done", "complete": complete})
+        self._connected_event.set()
+
+    def _connection_ended(self):
+        try:
+            self.close_all_tty_sessions()
+        except Exception:
             pass
+
+    async def _heartbeat_watchdog(self, ws):
+        while True:
+            await asyncio.sleep(self._HEARTBEAT_INTERVAL)
+            if self._ws is not ws:
+                return
+            self._send_nowait({"type": "ping"})
+            if time.monotonic() - self._last_activity > self._HEARTBEAT_TIMEOUT:
+                self._log(f"Direct: no response from Home Assistant for over {self._HEARTBEAT_TIMEOUT:.0f}s - reconnecting...")
+                try:
+                    ws.transport.abort()
+                except Exception:
+                    self._hard_restart()
+                return
 
     def _queue_command(self, key, payload):
         if self._cmd_queue is None:
@@ -305,17 +356,48 @@ class HADirectBase:
         for topic, payload in list(self.state_cache.items()):
             if topic.startswith("homeassistant/") and topic.endswith("/config"):
                 continue
+            if self._unchanged(topic, payload):
+                continue
             self._send_nowait({"type": "state", "key": topic, "value": payload, "retain": True})
+
+    def _unchanged(self, topic, payload):
+        now = time.monotonic()
+        sent = self._sent_states.get(topic)
+        if sent is not None and sent[0] == payload and now - sent[1] < _RESEND_SECONDS:
+            return True
+        self._sent_states[topic] = (payload, now)
+        return False
+
+    def _encode(self, obj):
+        text = json.dumps(obj)
+        if len(text) <= self._max_message:
+            return text
+        what = str(obj.get("key") or obj.get("object_id") or obj.get("request_id") or "")
+        if what not in self._too_large:
+            self._too_large.add(what)
+            self._log(f"Direct: {obj.get('type')} {what} left out, too large to send ({len(text) // 1024} KB)")
+        if obj.get("type") == "config_response":
+            return json.dumps({"type": "config_response", "request_id": obj.get("request_id"), "ok": False,
+                               "error": f"The answer is too large to send ({len(text) // 1024} KB)"})
+        return None
 
     async def _locked_send(self, payload):
         async with self._send_lock:
-            await self._ws.send(payload)
+            ws = self._ws
+            if ws is None:
+                return
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
 
     def _send_nowait(self, obj):
         if self._loop is None or self._ws is None or self._send_lock is None:
             return
         try:
-            asyncio.run_coroutine_threadsafe(self._locked_send(json.dumps(obj)), self._loop)
+            text = self._encode(obj)
+            if text is not None:
+                asyncio.run_coroutine_threadsafe(self._locked_send(text), self._loop)
         except Exception:
             pass
 
@@ -330,8 +412,9 @@ class HADirectBase:
             self._send_nowait(obj)
             return
         try:
-            future = asyncio.run_coroutine_threadsafe(self._locked_send(json.dumps(obj)), self._loop)
-            future.result(timeout=timeout)
+            text = self._encode(obj)
+            if text is not None:
+                asyncio.run_coroutine_threadsafe(self._locked_send(text), self._loop).result(timeout=timeout)
         except Exception:
             pass
 
@@ -377,29 +460,32 @@ class HADirectBase:
             if payload == "":
                 self._send_nowait({"type": "discovery_clear", "domain": domain, "object_id": object_id})
             else:
+                config = json.loads(payload)
+                for key in ("state_topic", "json_attributes_topic"):
+                    self._sent_states.pop(config.get(key), None)
                 self._send_nowait({
                     "type": "discovery",
                     "domain": domain,
                     "object_id": object_id,
-                    "config": json.loads(payload),
+                    "config": config,
                 })
-        else:
+        elif topic == getattr(self, "terminal_output_topic", None) or not self._unchanged(topic, payload):
             self._send_nowait({"type": "state", "key": topic, "value": payload, "retain": retain})
 
     def get_state(self, topic: str):
         return self.state_cache.get(topic, "")
 
     def clear_discovery(self, timeout=2.0):
-        per_message_timeout = min(float(timeout), 1.0)
+        deadline = time.monotonic() + float(timeout)
         for topic in list(self._known_discovery_topics):
             domain, object_id = _parse_discovery_topic(topic)
             if domain is None:
                 continue
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
             self.state_cache[topic] = ""
-            self._send_wait(
-                {"type": "discovery_clear", "domain": domain, "object_id": object_id},
-                per_message_timeout,
-            )
+            self._send_wait({"type": "discovery_clear", "domain": domain, "object_id": object_id}, min(left, 1.0))
 
 
     def _discovery_topic(self, domain, object_id):

@@ -1,10 +1,20 @@
+import functools
 import json
 import threading
 from contextlib import contextmanager
 
 
+def _one_at_a_time(method):
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        with self._status_lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class SystemStatusMixin:
     def init_system_status(self):
+        self._status_lock = threading.RLock()
         self._error_active = False
         self._error_reason = ""
         self._startup_error = ""
@@ -70,6 +80,7 @@ class SystemStatusMixin:
         self.publish(f"{self.base_topic}/busy", "ON" if self._busy_count > 0 else "OFF")
         self._publish_busy_job()
 
+    @_one_at_a_time
     def set_warning(self, active, reason=""):
         if not active:
             reason = self._standing_warning()
@@ -83,6 +94,7 @@ class SystemStatusMixin:
         )
         self.publish(f"{self.base_topic}/warning_reason", self._warning_reason)
 
+    @_one_at_a_time
     def set_error(self, active, reason=""):
         self._error_active = bool(active)
         self._error_reason = reason if active else ""
@@ -105,6 +117,7 @@ class SystemStatusMixin:
         reasons = [self._startup_error] + list(self._standing_errors.values())
         return "; ".join(r for r in reasons if r)
 
+    @_one_at_a_time
     def set_standing_error(self, key, reason):
         if self._standing_errors.get(key, "") == reason:
             return
@@ -120,6 +133,7 @@ class SystemStatusMixin:
     def _standing_warning(self):
         return "; ".join(r for r in self._standing_warnings.values() if r)
 
+    @_one_at_a_time
     def set_standing_warning(self, key, reason):
         if self._standing_warnings.get(key, "") == reason:
             return

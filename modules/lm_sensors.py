@@ -15,9 +15,7 @@ _INPUT = re.compile(r"^([a-z]+)\d*_input$")
 
 def _sensors_json():
     try:
-        result = subprocess.run(["sensors", "-j"], capture_output=True, text=True, timeout=10)
-        if result.returncode != 0:
-            return {}
+        result = subprocess.run(["sensors", "-j"], capture_output=True, text=True, errors="replace", timeout=10)
         data = json.loads(result.stdout)
     except Exception:
         return {}

@@ -8,46 +8,17 @@ class NetworkMonitor:
         self.last = None
 
     def _read_stat(self, name):
-        path = f"/sys/class/net/{self.iface}/statistics/{name}"
         try:
-            with open(path) as f:
+            with open(f"/sys/class/net/{self.iface}/statistics/{name}") as f:
                 return int(f.read().strip())
-        except Exception:
-            return 0
-
-    def _read_state(self):
-        operstate = f"/sys/class/net/{self.iface}/operstate"
-        try:
-            with open(operstate) as f:
-                return f.read().strip()
-        except Exception:
-            return "down"
+        except (OSError, ValueError):
+            return None
 
     def sample(self):
-        now = time.time()
-
-        rx_bytes = self._read_stat("rx_bytes")
-        tx_bytes = self._read_stat("tx_bytes")
-        state = self._read_state()
-
-        if self.last is None:
-            self.last = (rx_bytes, tx_bytes, now)
-            return {
-                "state": state,
-                "rx_mbps": 0.0,
-                "tx_mbps": 0.0,
-            }
-
-        last_rx, last_tx, last_t = self.last
-        dt = max(now - last_t, 0.001)
-
-        rx_mbps = (rx_bytes - last_rx) * 8 / dt / 1_000_000
-        tx_mbps = (tx_bytes - last_tx) * 8 / dt / 1_000_000
-
-        self.last = (rx_bytes, tx_bytes, now)
-
-        return {
-            "state": state,
-            "rx_mbps": round(rx_mbps, 3),
-            "tx_mbps": round(tx_mbps, 3),
-        }
+        now = time.monotonic()
+        rx, tx = self._read_stat("rx_bytes"), self._read_stat("tx_bytes")
+        before, self.last = self.last, (None if rx is None or tx is None else (rx, tx, now))
+        if not before or not self.last or rx < before[0] or tx < before[1]:
+            return None
+        seconds = max(now - before[2], 0.001)
+        return tuple((cur - old) * 8 / seconds / 1_000_000 for cur, old in ((rx, before[0]), (tx, before[1])))

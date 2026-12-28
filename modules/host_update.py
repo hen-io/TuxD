@@ -1,3 +1,6 @@
+import glob
+import os
+import platform
 import shutil
 import subprocess
 
@@ -51,6 +54,18 @@ _INSTALL_CMDS = {
 }
 
 
+_REFRESH_CMDS = {
+    "apt-get": "sudo -n apt-get -qq update",
+    "zypper": "sudo -n zypper -q -n refresh",
+}
+
+
+def refresh_package_lists():
+    cmd = _REFRESH_CMDS.get(_pkg_manager())
+    if cmd:
+        _run(cmd)
+
+
 def default_check_cmd():
     return _CHECK_CMDS.get(_pkg_manager()) or _CHECK_CMDS["apt-get"]
 
@@ -61,6 +76,45 @@ def default_list_cmd():
 
 def default_install_cmd():
     return _INSTALL_CMDS.get(_pkg_manager()) or _INSTALL_CMDS["apt-get"]
+
+
+def _boot_time():
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            return next(float(line.split()[1]) for line in f if line.startswith("btime "))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def reboot_reason():
+    for flag in ("/run/reboot-required", "/var/run/reboot-required"):
+        if os.path.exists(flag):
+            try:
+                with open(f"{flag}.pkgs", encoding="utf-8", errors="replace") as f:
+                    packages = sorted(set(f.read().split()))
+            except OSError:
+                packages = []
+            return "Updated: " + ", ".join(packages[:10]) if packages else "An updated package asks for it"
+    if os.path.exists("/run/systemd/container"):
+        return ""
+    running = platform.release()
+    boot = _boot_time()
+    images = [(os.stat(p).st_ctime, p) for p in glob.glob("/boot/vmlinuz-[0-9]*") if os.path.isfile(p)]
+    if boot and images:
+        installed, newest = max(images)
+        newest = os.path.basename(newest).partition("-")[2]
+        if installed > boot and newest != running:
+            return f"Kernel {newest} is installed, {running} is running"
+    modules = "/usr/lib/modules"
+    if os.path.isdir(modules) and os.listdir(modules) and not os.path.isdir(f"{modules}/{running}"):
+        return f"The running kernel ({running}) has been replaced"
+    if shutil.which("needs-restarting"):
+        try:
+            if subprocess.run(["needs-restarting", "-r"], capture_output=True, timeout=120).returncode == 1:
+                return "Core packages have been updated"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
 
 
 def parse_leading_int(s):

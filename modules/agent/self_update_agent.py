@@ -71,7 +71,16 @@ class SelfUpdateMixin:
                 state["release_url"] = release_url
 
         self._self_update_last_state = dict(state)
+        if self._self_update_installing:
+            state["in_progress"] = True
         self.publish(f"{base}/state", json.dumps(state), retain=True)
+
+        if new_version and not (release_notes or {}).get("failed_recently"):
+            self._update_status = "Update available"
+        elif not new_version:
+            self._update_status = "Up to date"
+        self.publish(f"{self.base_topic}/update_status", self._update_status, retain=True)
+        return new_version, release_notes or {}
 
     def _set_self_update_progress(self, in_progress):
         if not self._self_update_last_state:
@@ -84,19 +93,24 @@ class SelfUpdateMixin:
         threading.Thread(target=lambda: self._publish_self_update_state(force=True), daemon=True).start()
 
     def self_update_loop(self):
+        auto_update = bool((self.config.get("device") or {}).get("auto_update", False))
         while not self._stop_event.is_set():
             try:
-                self._publish_self_update_state()
+                new_version, notes = self._publish_self_update_state()
+                if (auto_update and new_version and not notes.get("failed_recently")
+                        and not getattr(self, "_busy_count", 0)):
+                    self.handle_self_update_install()
             except Exception:
                 pass
-            self._stop_event.wait(timeout=self._self_update_interval)
+            self._stop_event.wait(timeout=max(30.0, self._self_update_interval))
 
     def handle_self_update_install(self):
-        if not self._self_update_allow_install or self._self_update_installing:
-            return
-        if not callable(self._update_applier):
-            return
+        if self._self_update_allow_install:
+            self._start_self_update_install()
 
+    def _start_self_update_install(self):
+        if self._self_update_installing or not callable(self._update_applier):
+            return
         self._self_update_installing = True
         threading.Thread(target=self._run_self_update_install, daemon=True).start()
 
@@ -109,10 +123,19 @@ class SelfUpdateMixin:
             if self._terminal_output_enabled():
                 self.publish(self.terminal_output_topic, f"Installing TuxD {new_version}...")
             self._update_applier(new_version, src_type, src_val)
-        except Exception:
-            self._set_self_update_progress(False)
+            self._self_update_failed()
+        except Exception as e:
+            self._self_update_failed(e)
         finally:
             self._self_update_installing = False
+            self._set_self_update_progress(False)
+
+    def _self_update_failed(self, error=None):
+        self._update_status = "Update failed"
+        self.publish(f"{self.base_topic}/update_status", self._update_status, retain=True)
+        if self._terminal_output_enabled():
+            self.publish(self.terminal_output_topic,
+                         f"[TuxD update failed{f': {error}' if error else ''} - still on {self.version}]")
 
     def handle_self_update_install_from_url(self, url):
         if not self._self_update_allow_install or self._self_update_installing:
@@ -120,7 +143,7 @@ class SelfUpdateMixin:
         if not callable(self._update_applier):
             return
         url = (url or "").strip()
-        if not url:
+        if not url.lower().startswith(("https://", "http://")):
             return
         device = self.config.get("device", {}) or {}
         if device.get("password_hash") or device.get("password"):
@@ -138,7 +161,9 @@ class SelfUpdateMixin:
             if self._terminal_output_enabled():
                 self.publish(self.terminal_output_topic, f"Installing TuxD from {url}...")
             self._update_applier("offline-tarball", "url", url)
-        except Exception:
-            self._set_self_update_progress(False)
+            self._self_update_failed()
+        except Exception as e:
+            self._self_update_failed(e)
         finally:
             self._self_update_installing = False
+            self._set_self_update_progress(False)

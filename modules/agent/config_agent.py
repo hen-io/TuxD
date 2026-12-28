@@ -1,13 +1,14 @@
 import os
 import json
 import secrets
-import tempfile
 import threading
 import yaml
 import time
 import datetime
 
+from .base_direct import HADirectBase
 from modules.config_sync import write_config
+from modules.files import write_atomic
 from modules.password import is_password_hash, verify_password
 
 
@@ -38,7 +39,7 @@ class ConfigAgentMixin:
             return None
         if not given:
             return "required"
-        ok = verify_password(given, stored) if stored else secrets.compare_digest(str(given), plain)
+        ok = verify_password(given, stored) if stored else secrets.compare_digest(str(given).encode(), plain.encode())
         if ok:
             return None
         with _GUESS_LOCK:
@@ -101,24 +102,10 @@ class ConfigAgentMixin:
                 self._send_config_response(request_id, False, error=invalid)
                 return
 
-            mode = 0o600
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=".", prefix=".tuxd.conf.", delete=False
-            ) as tmp:
-                tmp.write(content)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                temp_path = tmp.name
-            os.chmod(temp_path, mode)
             with _CONFIG_LOCK:
-                os.replace(temp_path, _CONFIG_FILE)
+                write_atomic(_CONFIG_FILE, content.replace("\r\n", "\n"), private=True)
             self._send_config_response(request_id, True)
         except Exception as e:
-            try:
-                if "temp_path" in locals():
-                    os.unlink(temp_path)
-            except Exception:
-                pass
             self._send_config_response(request_id, False, error=str(e))
 
     def edit_config(self, change):
@@ -173,45 +160,35 @@ class ConfigAgentMixin:
         except Exception:
             pass
         try:
-            self.clear_discovery(timeout=5.0)
+            if not isinstance(self, HADirectBase):
+                self.clear_discovery(timeout=5.0)
         except Exception:
             pass
         self._hard_restart()
 
+    def _changed_files(self, seen):
+        changed = []
+        for path in seen:
+            with _CONFIG_LOCK:
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                own = path == _CONFIG_FILE and mtime == getattr(self, "_config_own_write_mtime", None)
+            if mtime != seen[path]:
+                if not own:
+                    changed.append(path)
+                seen[path] = mtime
+        return changed
+
     def config_file_watch_loop(self):
-        extra_config_path = self.config.get("device", {}).get("extra_config_path", "")
-
-        def _mtime(path):
-            try:
-                return os.path.getmtime(path)
-            except OSError:
-                return None
-
-        last_mtime = _mtime(_CONFIG_FILE)
-        if last_mtime is None:
-            print(f"TuxD: config_file_watch_loop could not read {_CONFIG_FILE}")
-        last_extra_mtime = _mtime(extra_config_path) if extra_config_path else None
+        seen = dict.fromkeys([_CONFIG_FILE] + [p for p in [(self.config.get("device") or {}).get("extra_config_path")] if p])
+        self._changed_files(seen)
 
         while not self._stop_event.wait(timeout=5.0):
-            with _CONFIG_LOCK:
-                mtime = _mtime(_CONFIG_FILE)
-                own_mtime = getattr(self, "_config_own_write_mtime", None)
-            extra_mtime = _mtime(extra_config_path) if extra_config_path else None
-
-            changed_path = None
-            if (
-                mtime is not None and last_mtime is not None and mtime != last_mtime
-                and mtime != own_mtime
-            ):
-                changed_path = _CONFIG_FILE
-            elif (
-                extra_config_path and extra_mtime is not None
-                and last_extra_mtime is not None and extra_mtime != last_extra_mtime
-            ):
-                changed_path = extra_config_path
-
-            if changed_path:
-                msg = f"TuxD: detected external change to {changed_path} - restarting now"
+            changed = self._changed_files(seen)
+            if changed:
+                msg = f"TuxD: detected external change to {changed[0]} - restarting now"
                 print(msg)
                 try:
                     if self._terminal_output_enabled():
@@ -222,6 +199,3 @@ class ConfigAgentMixin:
                     self._config_restart()
                 except Exception as e:
                     print(f"TuxD: restart after config change FAILED: {e!r}")
-
-            last_mtime = mtime
-            last_extra_mtime = extra_mtime

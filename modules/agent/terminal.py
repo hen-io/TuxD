@@ -80,6 +80,7 @@ class TerminalMixin:
         if not hasattr(self, "_terminal_queue"):
             self._terminal_queue = deque()
             self._terminal_queue_lock = threading.Lock()
+            self._terminal_wake = threading.Event()
 
         if not hasattr(self, "_terminal_cancel_event"):
             self._terminal_cancel_event = threading.Event()
@@ -162,6 +163,7 @@ class TerminalMixin:
                     dropped = self._terminal_queue.popleft()
             self._terminal_queue.append(cmd)
             depth = len(self._terminal_queue)
+        self._terminal_wake.set()
 
         if self._terminal_output_enabled():
             if dropped is not None:
@@ -195,6 +197,7 @@ class TerminalMixin:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         partial = ""
         refused = False
+        closed = False
         try:
             while True:
                 if self._stop_event.is_set():
@@ -206,6 +209,13 @@ class TerminalMixin:
                     stop_reason = f"stopped after {int(timeout)}s"
                     break
 
+                if closed:
+                    try:
+                        proc.wait(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+
                 ready, _, _ = select.select([fd], [], [], 0.5)
                 if not ready:
                     if proc.poll() is not None:
@@ -214,8 +224,11 @@ class TerminalMixin:
 
                 chunk = os.read(fd, 65536)
                 if not chunk:
-                    break
+                    closed = True
+                    continue
                 *lines, partial = (partial + decoder.decode(chunk)).split("\n")
+                if len(partial) > 8000:
+                    lines, partial = lines + [partial], ""
                 for line in lines:
                     if not on_line(line.rstrip("\r")):
                         refused = True
@@ -268,7 +281,8 @@ class TerminalMixin:
                     cmd = self._terminal_queue.popleft()
 
             if cmd is None:
-                self._stop_event.wait(timeout=0.5)
+                self._terminal_wake.wait(timeout=5)
+                self._terminal_wake.clear()
                 continue
 
             self._terminal_cancel_event.clear()
@@ -293,7 +307,8 @@ class TerminalMixin:
                 if published >= max_queue:
                     truncated = True
                     return False
-                wait_left = post_interval - (time.monotonic() - last_publish)
+                pause = 0 if getattr(self, "terminal_feed", False) else post_interval
+                wait_left = pause - (time.monotonic() - last_publish)
                 if wait_left > 0:
                     self._stop_event.wait(timeout=wait_left)
                 if self._terminal_output_enabled():

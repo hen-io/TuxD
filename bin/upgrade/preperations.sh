@@ -2,9 +2,16 @@
 set -e
 
 
-sudo apt install -y python3-websockets 2>/dev/null || true
+SUDO="sudo"
+[ "$(id -u)" -eq 0 ] && SUDO=""
+
+$SUDO apt-get install -y python3-websockets 2>/dev/null || true
 
 SCOPE="user"
+if [ $# -eq 0 ] && [ -f /etc/systemd/system/tuxd.service ]; then
+    echo "tuxd.service is installed (--system) - left as it is."
+    exit 0
+fi
 for arg in "$@"; do
     case "$arg" in
         --system) SCOPE="system" ;;
@@ -44,11 +51,11 @@ if [ "$SCOPE" = "system" ]; then
         RUN_USER="${SUDO_USER:-$(logname 2>/dev/null || whoami)}"
     fi
     UNIT_CONTENTS "multi-user.target" "User=${RUN_USER}
-" | sudo tee /etc/systemd/system/tuxd.service > /dev/null
-    sudo systemctl daemon-reload
-    sudo systemctl enable tuxd.service
+" | $SUDO tee /etc/systemd/system/tuxd.service > /dev/null
+    $SUDO systemctl daemon-reload
+    $SUDO systemctl enable tuxd.service
     echo "tuxd.service installed (--system, running as ${RUN_USER}) - not started automatically."
-    echo "Start it with: sudo systemctl restart tuxd.service"
+    echo "Start it with: ${SUDO:+$SUDO }systemctl restart tuxd.service"
 else
     UNIT_DIR="$HOME/.config/systemd/user"
     mkdir -p "$UNIT_DIR"

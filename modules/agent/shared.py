@@ -4,6 +4,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 
 
 def slugify(s):
@@ -102,16 +103,47 @@ def run_cmd(cmd: str, env=None, timeout=None):
     if not cmd or cmd.strip() == "":
         return ""
     try:
-        result = subprocess.run(
+        with subprocess.Popen(
             shell_cmd(cmd),
             shell=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             env=env,
-            timeout=timeout,
-        )
-        return result.stdout.strip()
-    except subprocess.TimeoutExpired:
-        return f"ERR: timed out after {timeout}s"
+            start_new_session=bool(timeout),
+        ) as proc:
+            try:
+                return (proc.communicate(timeout=timeout)[0] or "").strip()
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                return f"ERR: timed out after {timeout}s"
     except Exception as e:
         return f"ERR: {e}"
+
+
+def number(value, default):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def run_every(stop_event, jobs):
+    jobs = [(max(1.0, seconds), job) for seconds, job in jobs]
+    due = [0.0] * len(jobs)
+    while jobs and not stop_event.is_set():
+        for i, (seconds, job) in enumerate(jobs):
+            if time.monotonic() < due[i]:
+                continue
+            if stop_event.is_set():
+                return
+            due[i] = time.monotonic() + seconds
+            try:
+                job()
+            except Exception:
+                pass
+        stop_event.wait(timeout=max(0.05, min(due) - time.monotonic()))

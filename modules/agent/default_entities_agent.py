@@ -1,32 +1,31 @@
-import time
 from pathlib import Path
 
 import yaml
 
-from .shared import SENSOR_CMD_TIMEOUT, run_cmd
+from .shared import SENSOR_CMD_TIMEOUT, number, run_cmd, run_every
 
 _BIN = Path(__file__).resolve().parent.parent.parent / "bin"
+
+
+def _object_id(s):
+    return s.get("object_id") or s.get("name", "").lower().replace(" ", "_")
 
 
 class DefaultEntitiesMixin:
     def init_default_entities(self):
         self._default_entities = []
-        self._default_entities_last_run = {}
         try:
             path = _BIN / "default_entities.yaml"
             if path.exists():
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-                self._default_entities = data.get("sensors", []) or []
+                self._default_entities = [s for s in data.get("sensors") or []
+                                          if isinstance(s, dict) and s.get("enabled", True)]
         except Exception:
             pass
 
     def register_default_entities(self):
         for s in self._default_entities:
-            if not isinstance(s, dict) or not s.get("enabled", True):
-                continue
-
-            object_id = s.get("object_id") or s.get("name", "").lower().replace(" ", "_")
-
+            object_id = _object_id(s)
             self._sensor_discovery(
                 object_id=f"builtin_{object_id}",
                 name=s.get("name", object_id),
@@ -37,36 +36,12 @@ class DefaultEntitiesMixin:
                 device_class=s.get("device_class"),
             )
 
+    def _poll_default_entity(self, s):
+        value = run_cmd(s["cmd"], timeout=SENSOR_CMD_TIMEOUT).split("\n")[0]
+        self.publish(f"{self.base_topic}/builtin/{_object_id(s)}", value + s.get("suffix", "") if value else value)
+
     def run_default_entities_loop(self):
-        while not self._stop_event.is_set():
-            now = time.time()
-
-            for s in self._default_entities:
-                if self._stop_event.is_set():
-                    return
-                if not isinstance(s, dict) or not s.get("enabled", True):
-                    continue
-
-                object_id = s.get("object_id") or s.get("name", "").lower().replace(" ", "_")
-                cmd = s.get("cmd", "")
-                interval = s.get("update_interval", 60)
-
-                if now - self._default_entities_last_run.get(object_id, 0) < interval:
-                    continue
-
-                self._default_entities_last_run[object_id] = now
-
-                if not cmd:
-                    continue
-
-                output = run_cmd(cmd, timeout=SENSOR_CMD_TIMEOUT)
-                lines = output.split("\n")
-                value = lines[0] if lines else ""
-                suffix = s.get("suffix", "")
-
-                self.publish(
-                    f"{self.base_topic}/builtin/{object_id}",
-                    value + suffix if value else value,
-                )
-
-            self._stop_event.wait(timeout=1)
+        run_every(self._stop_event, [
+            (number(s.get("update_interval"), 60), lambda s=s: self._poll_default_entity(s))
+            for s in self._default_entities if s.get("cmd")
+        ])

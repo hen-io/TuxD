@@ -10,6 +10,10 @@ from .base_direct import HADirectBase
 class RestartMixin:
     def _hard_restart(self):
         try:
+            self.save_log_hits()
+        except Exception:
+            pass
+        try:
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception as e:
             print(f"TuxD: os.execv failed ({e!r}) - exiting instead so the service supervisor restarts us")

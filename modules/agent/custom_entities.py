@@ -1,7 +1,6 @@
-import time
 import datetime
 import threading
-from .shared import SENSOR_CMD_TIMEOUT, run_cmd
+from .shared import SENSOR_CMD_TIMEOUT, number, run_cmd, run_every, stream_cmd
 
 
 _POWER_BUTTONS = {
@@ -45,26 +44,16 @@ class CustomEntitiesMixin:
                 device_class=s.get("device_class")
             )
 
+    def _poll_custom_sensor(self, s):
+        slug = s["name"].replace(" ", "_").lower()
+        output = run_cmd(s.get("cmd") or s.get("command", ""), timeout=SENSOR_CMD_TIMEOUT)
+        self.publish(f"{self.base_topic}/custom_sensor/{slug}", output)
+
     def custom_sensor_loop(self):
-        next_run = {}
-        while not self._stop_event.is_set():
-            now = time.time()
-            for s in self.custom_sensors:
-                if self._stop_event.is_set():
-                    return
-                name = s["name"]
-                slug = name.replace(" ", "_").lower()
-                cmd = s.get("cmd") or s.get("command", "")
-                interval = s.get("update_interval", 10)
-
-                nr = next_run.get(slug, 0)
-                if now >= nr:
-                    output = run_cmd(cmd, timeout=SENSOR_CMD_TIMEOUT)
-                    topic = f"{self.base_topic}/custom_sensor/{slug}"
-                    self.publish(topic, output)
-                    next_run[slug] = now + interval
-
-            self._stop_event.wait(timeout=1)
+        run_every(self._stop_event, [
+            (number(s.get("update_interval"), 10), lambda s=s: self._poll_custom_sensor(s))
+            for s in self.custom_sensors
+        ])
 
     def register_custom_buttons(self):
         for b in self.custom_buttons:
@@ -94,22 +83,14 @@ class CustomEntitiesMixin:
                     msg = f'{ts}: Button "{b["name"]}" pressed! > {cmd}'
                     self.publish(self.terminal_output_topic, msg)
                 power = slug if slug in _POWER_BUTTONS and hasattr(self, "before_power_off") else None
-                if write_to_terminal:
-                    def _run(c=cmd, n=b["name"]):
-                        if power:
-                            self.before_power_off(power)
-                        with self.busy(f"button: {n}"):
-                            output = run_cmd(c)
-                        if output and self._terminal_output_enabled():
-                            for line in output.split("\n"):
-                                if line:
-                                    self.publish(self.terminal_output_topic, line)
-                    threading.Thread(target=_run, daemon=True).start()
-                else:
-                    def _run_quiet(c=cmd, n=b["name"]):
-                        if power:
-                            self.before_power_off(power)
-                        with self.busy(f"button: {n}"):
-                            run_cmd(c)
-                    threading.Thread(target=_run_quiet, daemon=True).start()
+
+                def _run(c=cmd, n=b["name"]):
+                    if power:
+                        self.before_power_off(power)
+                    with self.busy(f"button: {n}"):
+                        if write_to_terminal:
+                            self.run_to_terminal(c)
+                        else:
+                            stream_cmd(c)
+                threading.Thread(target=_run, daemon=True).start()
                 return

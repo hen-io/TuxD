@@ -124,20 +124,20 @@ class LMSensorsMixin:
             schedule, last_sent, avg_keys = {}, {}, []
             for raw_key, sc in sensors_cfg.items():
                 try:
-                    schedule[raw_key] = int(sc.get("update_interval", default_interval))
+                    schedule[raw_key] = max(1, int(sc.get("update_interval", default_interval)))
                 except (TypeError, ValueError):
-                    schedule[raw_key] = default_interval
-                last_sent[raw_key] = 0.0
+                    schedule[raw_key] = max(1, default_interval)
                 if sc.get("include_in_avg_sensor", False):
                     avg_keys.append(raw_key)
             if not schedule:
                 return
 
             while not self._stop_event.is_set() and getattr(self, "_lm_generation", 0) == generation:
-                now = time.time()
-                due_keys = [k for k, every in schedule.items() if every <= 0 or (now - last_sent.get(k, 0.0)) >= every]
+                now = time.monotonic()
+                due_keys = [k for k, every in schedule.items() if k not in last_sent or now - last_sent[k] >= every]
                 if due_keys:
-                    values = read_lm_sensors(include=due_keys)
+                    last_sent.update(dict.fromkeys(due_keys, now))
+                    values = read_lm_sensors()
                     any_avg_updated = False
                     for raw_key in due_keys:
                         if raw_key not in values:
@@ -147,21 +147,16 @@ class LMSensorsMixin:
                         except (TypeError, ValueError):
                             decimals = default_accuracy_decimals
                         self.publish(f"{self.base_topic}/lm_{raw_key}", round(values[raw_key], decimals))
-                        last_sent[raw_key] = now
                         if raw_key in avg_keys:
                             any_avg_updated = True
 
-                    if any_avg_updated and avg_keys:
+                    if any_avg_updated:
+                        nums = [values[k] for k in avg_keys if k in values]
                         try:
-                            vals = read_lm_sensors(include=avg_keys)
-                            nums = [v for v in vals.values() if isinstance(v, (int, float))]
-                            if nums:
-                                try:
-                                    avg_decimals = int(lm_cfg.get("avg_accuracy_decimals", default_accuracy_decimals))
-                                except (TypeError, ValueError):
-                                    avg_decimals = default_accuracy_decimals
-                                self.publish(f"{self.base_topic}/lm_avg_temp", round(sum(nums) / len(nums), avg_decimals))
-                        except Exception:
-                            pass
+                            avg_decimals = int(lm_cfg.get("avg_accuracy_decimals", default_accuracy_decimals))
+                        except (TypeError, ValueError):
+                            avg_decimals = default_accuracy_decimals
+                        self.publish(f"{self.base_topic}/lm_avg_temp", round(sum(nums) / len(nums), avg_decimals))
 
-                self._stop_event.wait(timeout=1)
+                due = min(last_sent[k] + every for k, every in schedule.items())
+                self._stop_event.wait(timeout=min(5.0, max(0.1, due - time.monotonic())))

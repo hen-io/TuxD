@@ -6,7 +6,9 @@ import time
 from pathlib import Path
 
 from .shared import SENSOR_CMD_TIMEOUT, run_cmd
-from modules.host_update import update_count, update_list, default_install_cmd, parse_leading_int
+from modules.host_update import (
+    default_install_cmd, parse_leading_int, reboot_reason, refresh_package_lists, update_count, update_list,
+)
 
 _DEBIAN_UPDATE_SCRIPT = Path(__file__).resolve().parents[2] / "bin" / "etc" / "debian_update.sh"
 
@@ -109,6 +111,15 @@ class HostUpdateMixin:
             entity_category="diagnostic",
         )
 
+        self._binary_sensor_discovery(
+            "reboot_required",
+            "Reboot required",
+            f"{base}/reboot_required",
+            icon="mdi:restart-alert",
+            attributes_topic=f"{base}/reboot_required_attributes",
+            entity_category="diagnostic",
+        )
+
         if not self._host_update_installing and self._host_update_last_state is None:
             self.publish(
                 f"{base}/state",
@@ -128,13 +139,25 @@ class HostUpdateMixin:
 
         interval = float(cfg.get("update_interval", 3600))
 
+        next_count = 0.0
         while not self._stop_event.is_set():
-            published = False
-            try:
-                published = self._publish_host_update_state()
-            except Exception:
-                published = False
-            self._stop_event.wait(timeout=interval if published else min(interval, 30.0))
+            self._publish_reboot_required()
+            if time.monotonic() >= next_count:
+                try:
+                    published = self._publish_host_update_state()
+                except Exception:
+                    published = False
+                next_count = time.monotonic() + (interval if published else min(interval, 30.0))
+            self._stop_event.wait(timeout=min(600.0, max(1.0, next_count - time.monotonic())))
+
+    def _publish_reboot_required(self):
+        try:
+            reason = reboot_reason()
+        except Exception:
+            return
+        base = f"{self.base_topic}/host_update/reboot_required"
+        self.publish(base, "ON" if reason else "OFF")
+        self.publish(f"{base}_attributes", json.dumps({"reason": reason}))
 
     def _docker_update_count(self, cfg):
         if not cfg.get("include_docker_updates", True):
@@ -215,10 +238,21 @@ class HostUpdateMixin:
         return ids
 
     def handle_host_update_check(self):
+        threading.Thread(target=self.check_host_updates_now, daemon=True).start()
+
+    def check_host_updates_now(self):
         cfg = self.config.get("host_update", {}) or {}
-        if not cfg.get("enabled", False):
-            return
-        threading.Thread(target=self._publish_host_update_state, daemon=True).start()
+        if not cfg.get("enabled", False) or self._host_update_installing:
+            return False
+        refresh_package_lists()
+        return self._recount_host_updates()
+
+    def _recount_host_updates(self):
+        source = ((self.config.get("host_update") or {}).get("count_source") or "updates_available").strip()
+        if source:
+            self.refresh_status_command(source)
+        self._publish_reboot_required()
+        return self._publish_host_update_state()
 
     def _set_host_update_progress(self, in_progress):
         if not self._host_update_last_state:
@@ -294,22 +328,17 @@ class HostUpdateMixin:
 
     def _run_host_update_button(self, slug, cmd):
         name = _STANDARD_BUTTONS[slug][0]
-        out = ""
         try:
             self._set_host_update_progress(True)
             with self.busy(f"button: {name}"):
-                out = self.run_to_terminal(cmd, f'Button "{name}" pressed!', timeout=self._install_timeout())
+                self.run_to_terminal(cmd, f'Button "{name}" pressed!', timeout=self._install_timeout())
         except Exception:
             pass
         finally:
             self._host_update_installing = False
 
         try:
-            cfg = self.config.get("host_update", {}) or {}
-            source = (cfg.get("count_source") or "updates_available").strip()
-            if source:
-                self.refresh_status_command(source)
-            if not self._publish_host_update_state():
+            if not self._recount_host_updates():
                 self._set_host_update_progress(False)
         except Exception:
             self._set_host_update_progress(False)
@@ -340,11 +369,7 @@ class HostUpdateMixin:
         self._host_update_installing = False
 
         try:
-            cfg = self.config.get("host_update", {}) or {}
-            source = (cfg.get("count_source") or "updates_available").strip()
-            if source:
-                self.refresh_status_command(source)
-            if not self._publish_host_update_state():
+            if not self._recount_host_updates():
                 self._set_host_update_progress(False)
         except Exception:
             self._set_host_update_progress(False)

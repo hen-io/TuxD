@@ -19,14 +19,17 @@ ACTIONS = {
 
 ONE_STACK_ACTIONS = ("--rollback", "--remove", "--prune")
 
+_HEALTHCHECK = ("--healthcheck",)
+_CHECK_IMAGES = ("--healthcheck", "--check-images")
 HOST_ACTIONS = {
-    "Check images": (("--healthcheck", "--check-images"), False),
-    "Update outdated stacks": (("--auto", "--only-outdated"), False),
-    "Check for TugBoat update": (("--check-update",), True),
-    "Update TugBoat": (("--self-update",), True),
-    "Soft reset": (("--soft-reset",), True),
-    "Run fixes": (("--run-fixes",), True),
-    "Delete all backups": (("--prune", "--all", "--auto"), False),
+    "Check for updates": (("--check-update",), _CHECK_IMAGES),
+    "Check images": (_CHECK_IMAGES,),
+    "Update outdated stacks": (("--auto", "--only-outdated"),),
+    "Check for TugBoat update": (("--check-update",), _HEALTHCHECK),
+    "Update TugBoat": (("--self-update",), _HEALTHCHECK),
+    "Soft reset": (("--soft-reset",), _HEALTHCHECK),
+    "Run fixes": (("--run-fixes",), _HEALTHCHECK),
+    "Delete all backups": (("--prune", "--all", "--auto"),),
 }
 
 DEFAULT_STATUS_FILES = (".TugBoat/tugboat.json", "TugBoat/tugboat.json", "tugboat.json")

@@ -21,6 +21,8 @@ def _run(args):
 
 def _split_bin(docker_bin):
     parts = str(docker_bin or "docker").split()
+    if len(parts) > 1 and parts[0] == "sudo" and os.geteuid() == 0:
+        parts = parts[1:]
     return parts if parts else ["docker"]
 
 
@@ -83,12 +85,15 @@ def compose_containers(compose_files, docker_bin="docker"):
     base = _split_bin(docker_bin)
     containers = []
     seen = set()
+    complete = True
 
     for path in compose_files or []:
         if not path or not os.path.isfile(path):
             continue
 
         raw = _run(base + ["compose", "-f", path, "ps", "--format", "json", "--all"])
+        if raw is None:
+            complete = False
         for entry in _parse_ps_output(raw):
             norm = _normalize_ps_entry(entry, path)
             key = norm["id"] or norm["name"]
@@ -97,7 +102,7 @@ def compose_containers(compose_files, docker_bin="docker"):
             seen.add(key)
             containers.append(norm)
 
-    return containers
+    return containers, complete
 
 
 def inspect_containers(ids, docker_bin="docker"):

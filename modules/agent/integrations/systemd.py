@@ -7,7 +7,8 @@ from ..shared import SENSOR_CMD_TIMEOUT, run_cmd, slugify
 from .base import Action, Integration
 
 _UNIT = re.compile(r"^[A-Za-z0-9@._:\\-]+$")
-_PROPS = "Id,LoadState,ActiveState,SubState,UnitFileState,Description,ActiveEnterTimestamp"
+_PROPS = "Id,Names,LoadState,ActiveState,SubState,UnitFileState,Description,ActiveEnterTimestamp"
+_MAX_MISSED = 3
 _VERBS = {
     "start": ("Start", "mdi:play", False),
     "stop": ("Stop", "mdi:stop", True),
@@ -35,6 +36,8 @@ def parse_show(output):
         if not line.strip():
             if current.get("Id"):
                 units[current["Id"]] = current
+                for name in current.get("Names", "").split():
+                    units.setdefault(name, current)
             current = {}
             continue
         key, _, value = line.partition("=")
@@ -68,7 +71,7 @@ class SystemdIntegration(Integration):
     def _systemctl(scope, *args):
         if scope == "user":
             return "systemctl --user " + " ".join(args)
-        sudo = "" if os.geteuid() == 0 else "sudo "
+        sudo = "" if os.geteuid() == 0 or args[0] == "show" else "sudo "
         return f"{sudo}systemctl " + " ".join(args)
 
     def register(self):
@@ -90,7 +93,10 @@ class SystemdIntegration(Integration):
 
     def poll(self):
         services = self.services()
-        failed = {}
+        missed = self.__dict__.setdefault("_missed", {})
+        last = self.__dict__.setdefault("_failed", {})
+        failed = {self._label(scope, unit): last.get(self._label(scope, unit), False)
+                  for _, scope, unit in services}
         for scope in ("system", "user"):
             units = [unit for _, s, unit in services if s == scope]
             if not units:
@@ -98,6 +104,12 @@ class SystemdIntegration(Integration):
             out = run_cmd(self._systemctl(scope, "show", "--no-pager", "-p", _PROPS, "--",
                                           *map(shlex.quote, units)), timeout=SENSOR_CMD_TIMEOUT)
             shown = parse_show(out)
+            missed[scope] = 0 if shown else missed.get(scope, 0) + 1
+            if not shown:
+                if missed[scope] >= _MAX_MISSED or not last:
+                    for unit in units:
+                        self.publish_changed(f"{self.base_topic}/{self._slug(scope, unit)}/state", "unknown")
+                continue
             for unit in units:
                 info = shown.get(unit, {})
                 loaded = info.get("LoadState", "") != "not-found"
@@ -113,6 +125,7 @@ class SystemdIntegration(Integration):
                     "since": info.get("ActiveEnterTimestamp", ""),
                 }))
                 failed[self._label(scope, unit)] = state in ("failed", "not-found")
+        self._failed = failed
         if hasattr(self.agent, "sync_stack_alerts"):
             self.agent.sync_stack_alerts("systemd", failed)
 

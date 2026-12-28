@@ -4,6 +4,7 @@ from .base import Action, Integration
 
 _ICONS = {"Update": "mdi:update", "Start": "mdi:play", "Stop": "mdi:stop", "Restart": "mdi:restart",
           "Remove": "mdi:delete-outline", "Health Check": "mdi:heart-pulse",
+          "Check for updates": "mdi:cloud-refresh",
           "Check images": "mdi:image-search-outline", "Update outdated stacks": "mdi:update",
           "Check for TugBoat update": "mdi:cloud-search-outline", "Update TugBoat": "mdi:ferry",
           "Soft reset": "mdi:backup-restore", "Run fixes": "mdi:wrench-outline",

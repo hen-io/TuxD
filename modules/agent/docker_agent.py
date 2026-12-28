@@ -1,9 +1,10 @@
 import json
 import os
+import shlex
 import threading
 import time
 
-from .shared import run_cmd, slugify as _slug
+from .shared import slugify as _slug
 from modules.docker_monitor import (
     compose_containers,
     inspect_containers,
@@ -40,11 +41,10 @@ class DockerMixin:
         self._docker_image_update_state = {}
         self._docker_image_last_digests = {}
         self._docker_installing = set()
-        self._docker_last_image_check = 0.0
+        self._docker_image_lock = threading.Lock()
         self._docker_stat_prev = {}
         self._docker_stat_known = set()
         self._docker_stat_meta = {}
-        self._docker_last_stats = 0.0
         self._docker_stacks = {}
         self._docker_stack_health = {}
 
@@ -247,68 +247,96 @@ class DockerMixin:
         if not cfg.get("enabled", False):
             return
 
-        interval = float(cfg.get("update_interval", 60))
-        image_interval = float(cfg.get("image_check_interval", 3600))
+        threading.Thread(target=self._docker_image_loop, daemon=True).start()
+
+        interval = max(1.0, float(cfg.get("update_interval", 60)))
         docker_bin = cfg.get("docker_binary", "docker")
         base = f"{self.base_topic}/docker"
+        scfg = cfg.get("stats", {}) or {}
+        stats_interval = max(1.0, float(scfg.get("update_interval", 30))) if self._docker_stats_active(scfg) else None
 
+        merged_conts = []
+        failed_rounds = 0
+        next_poll = next_stats = time.monotonic()
         while not self._stop_event.is_set():
             if not self._docker_has_compose_file():
                 self._stop_event.wait(timeout=interval)
                 continue
 
-            merged_conts = []
-            try:
-                conts = compose_containers(self._docker_compose_files, docker_bin)
-                info = inspect_containers([c["id"] for c in conts], docker_bin)
-
-                merged_conts = [dict(c, **info.get(c["name"], {})) for c in conts]
-
-                running = sum(
-                    1 for c in merged_conts
-                    if (c.get("status") or c.get("state")) == "running"
-                )
-
-                bad = {}
-                for c in merged_conts:
-                    reasons = self._docker_container_errors(c["name"], c)
-                    if reasons:
-                        bad[c["name"]] = reasons
-
-                self.publish(f"{base}/containers_up", running)
-                self.publish(f"{base}/containers_error", "ON" if bad else "OFF")
-                self.publish(
-                    f"{base}/containers_error_attributes",
-                    json.dumps({
-                        "count": len(bad),
-                        "total": len(merged_conts),
-                        "containers": [{"name": n, "reasons": r} for n, r in bad.items()],
-                    }),
-                )
-                self._docker_publish_stacks(merged_conts, bad, base)
-            except Exception:
-                pass
-
-            now = time.time()
-            if now - self._docker_last_image_check >= image_interval:
-                found = False
+            if time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + interval
                 try:
-                    found = self._docker_check_images(merged_conts, docker_bin, base)
+                    conts, complete = self._docker_containers(docker_bin)
+                    failed_rounds = 0 if complete else failed_rounds + 1
+                    if complete or failed_rounds >= 3:
+                        merged_conts = conts
+                        self._docker_publish_containers(merged_conts, base)
                 except Exception:
-                    found = False
-                self._docker_last_image_check = now if found else now - image_interval + min(image_interval, 30.0)
+                    pass
 
-            scfg = cfg.get("stats", {}) or {}
-            if self._docker_stats_active(scfg):
-                stats_interval = float(scfg.get("update_interval", 30))
-                if now - self._docker_last_stats >= stats_interval:
-                    self._docker_last_stats = now
-                    try:
-                        self._docker_publish_stats(merged_conts, scfg, docker_bin, base)
-                    except Exception:
-                        pass
+            if stats_interval and time.monotonic() >= next_stats:
+                next_stats = time.monotonic() + stats_interval
+                try:
+                    self._docker_publish_stats(merged_conts, scfg, docker_bin, base)
+                except Exception:
+                    pass
 
-            self._stop_event.wait(timeout=interval)
+            due = min(next_poll, next_stats) if stats_interval else next_poll
+            self._stop_event.wait(timeout=max(0.2, due - time.monotonic()))
+
+    def _docker_containers(self, docker_bin):
+        conts, complete = compose_containers(self._docker_compose_files, docker_bin)
+        info = inspect_containers([c["id"] for c in conts], docker_bin)
+        complete = complete and bool(info or not conts)
+        return [dict(c, **info.get(c["name"], {})) for c in conts], complete
+
+    def _docker_publish_containers(self, merged_conts, base):
+        running = sum(
+            1 for c in merged_conts
+            if (c.get("status") or c.get("state")) == "running"
+        )
+
+        bad = {}
+        for c in merged_conts:
+            reasons = self._docker_container_errors(c["name"], c)
+            if reasons:
+                bad[c["name"]] = reasons
+
+        self.publish(f"{base}/containers_up", running)
+        self.publish(f"{base}/containers_error", "ON" if bad else "OFF")
+        self.publish(
+            f"{base}/containers_error_attributes",
+            json.dumps({
+                "count": len(bad),
+                "total": len(merged_conts),
+                "containers": [{"name": n, "reasons": r} for n, r in bad.items()],
+            }),
+        )
+        self._docker_publish_stacks(merged_conts, bad, base)
+
+    def _docker_image_loop(self):
+        interval = max(60.0, float((self.config.get("docker") or {}).get("image_check_interval", 3600)))
+        while not self._stop_event.is_set():
+            try:
+                found = self.check_docker_images_now()
+            except Exception:
+                found = False
+            self._stop_event.wait(timeout=interval if found else 30.0)
+
+    def check_docker_images_now(self):
+        cfg = self.config.get("docker", {}) or {}
+        if not cfg.get("enabled", False) or not self._docker_has_compose_file():
+            return False
+        if not self._docker_image_lock.acquire(blocking=False):
+            with self._docker_image_lock:
+                return True
+        try:
+            docker_bin = cfg.get("docker_binary", "docker")
+            conts, complete = self._docker_containers(docker_bin)
+            conts = [c for c in conts if "repo_digests" in c]
+            return self._docker_check_images(conts, docker_bin, f"{self.base_topic}/docker", complete)
+        finally:
+            self._docker_image_lock.release()
 
     def _docker_stats_active(self, scfg):
         if scfg.get("enabled", False):
@@ -417,7 +445,14 @@ class DockerMixin:
                         self.publish(f"{sbase}/blk_read", self._mbps(st["blk_read_bytes"], prev[2], dt))
                         self.publish(f"{sbase}/blk_write", self._mbps(st["blk_write_bytes"], prev[3], dt))
 
-    def _docker_check_images(self, merged_conts, docker_bin, base):
+    def _docker_forget_image(self, ref):
+        slug = _slug(ref)
+        self._docker_known_images.discard(ref)
+        for cache in (self._docker_image_meta, self._docker_image_update_state, self._docker_image_last_digests):
+            cache.pop(slug, None)
+        self.publish(self._discovery_topic("update", f"docker_image_{slug}_update"), "", retain=True)
+
+    def _docker_check_images(self, merged_conts, docker_bin, base, complete=True):
         refs = {}
         for c in merged_conts:
             ref = c.get("image_ref") or c.get("image", "")
@@ -432,7 +467,14 @@ class DockerMixin:
             if svc and svc not in entry["services"]:
                 entry["services"].append(svc)
 
+        if refs and complete:
+            for ref in self._docker_known_images - set(refs):
+                if _slug(ref) not in self._docker_installing:
+                    self._docker_forget_image(ref)
+
         for ref in sorted(refs):
+            if self._stop_event.is_set():
+                break
             if not image_is_updatable(ref):
                 continue
 
@@ -491,7 +533,7 @@ class DockerMixin:
         self._publish_docker_image_state(base, slug, ref, local, remote, in_progress=in_progress)
 
     def docker_update_count(self):
-        return sum(1 for v in self._docker_image_update_state.values() if v)
+        return sum(1 for v in list(self._docker_image_update_state.values()) if v)
 
     def handle_docker_update_install(self, topic):
         cfg = self.config.get("docker", {}) or {}
@@ -512,17 +554,9 @@ class DockerMixin:
             return
 
         docker_bin = cfg.get("docker_binary", "docker")
-        services = " ".join(meta.get("services") or [])
-        if services:
-            cmd = (
-                f'{docker_bin} compose -f "{compose_file}" pull {services} && '
-                f'{docker_bin} compose -f "{compose_file}" up -d {services}'
-            )
-        else:
-            cmd = (
-                f'{docker_bin} compose -f "{compose_file}" pull && '
-                f'{docker_bin} compose -f "{compose_file}" up -d'
-            )
+        services = "".join(f" {shlex.quote(str(s))}" for s in meta.get("services") or [])
+        compose = f"{docker_bin} compose -f {shlex.quote(compose_file)}"
+        cmd = f"{compose} pull{services} && {compose} up -d{services}"
 
         self._docker_installing.add(slug)
         threading.Thread(
@@ -538,10 +572,7 @@ class DockerMixin:
             with self.busy(f"docker update: {ref or slug}"):
                 self.run_to_terminal(cmd, f"Updating {ref or slug}")
 
-            conts = compose_containers(self._docker_compose_files, docker_bin)
-            info = inspect_containers([c["id"] for c in conts], docker_bin)
-            merged = [dict(c, **info.get(c["name"], {})) for c in conts]
-
+            merged, _complete = self._docker_containers(docker_bin)
             digests = []
             for c in merged:
                 if (c.get("image_ref") or c.get("image", "")) == ref:

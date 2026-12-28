@@ -1,89 +1,66 @@
 import json
-import time
-from .shared import SENSOR_CMD_TIMEOUT, run_cmd
+import os
+import re
+
+from .shared import SENSOR_CMD_TIMEOUT, number, run_cmd, run_every
 
 _DEFAULT_SUFFIXES = {
     "updates_available": " new updates",
 }
 
+_PLAIN = re.compile(r"[A-Za-z0-9_.,:/+@%= -]*")
+
 
 class StatusCommandsMixin:
     def init_status(self):
         self.commands_status = (self.config.get("commands") or {}).get("status") or {}
-        self._status_last_run = {}
         self._status_env = {}
 
+    def _active_status_commands(self):
+        return {key: cfg for key, cfg in self.commands_status.items()
+                if isinstance(cfg, dict) and cfg.get("enabled", False)}
+
     def register_status_commands(self):
-        for key, cfg in self.commands_status.items():
-            if not isinstance(cfg, dict):
-                continue
-            if not cfg.get("enabled", False):
-                continue
-
-            obj_id = f"status_{key}"
-            topic = f"{self.base_topic}/{key}"
-            attr_topic = f"{self.base_topic}/{key}_attributes"
-            custom_name = cfg.get("name")
-
+        for key, cfg in self._active_status_commands().items():
             self._sensor_discovery(
-                object_id=obj_id,
-                name=custom_name or key.replace("_", " ").title(),
-                state_topic=topic,
+                object_id=f"status_{key}",
+                name=cfg.get("name") or key.replace("_", " ").title(),
+                state_topic=f"{self.base_topic}/{key}",
                 icon=cfg.get("icon") or "mdi:information-outline",
-                attributes_topic=attr_topic,
+                attributes_topic=f"{self.base_topic}/{key}_attributes",
                 device_class=cfg.get("device_class"),
             )
 
     def run_status_commands_loop(self):
-        while not self._stop_event.is_set():
-            now = time.time()
-
-            for key, cfg in self.commands_status.items():
-                if self._stop_event.is_set():
-                    return
-                if not isinstance(cfg, dict):
-                    continue
-
-                if not cfg.get("enabled", False):
-                    continue
-
-                interval = cfg.get("update_interval", 10)
-                cmd = cfg.get("cmd", "")
-
-                last = self._status_last_run.get(key, 0)
-                if now - last < interval:
-                    continue
-
-                self._status_last_run[key] = now
-
-                if not cmd:
-                    continue
-
-                self._run_status_command(key, cfg)
-
-            self._stop_event.wait(timeout=1)
+        run_every(self._stop_event, [
+            (number(cfg.get("update_interval"), 10), lambda key=key, cfg=cfg: self._run_status_command(key, cfg))
+            for key, cfg in self._active_status_commands().items() if cfg.get("cmd")
+        ])
 
     def _run_status_command(self, key, cfg):
         expanded = cfg.get("cmd", "")
-        for var, val in self._status_env.items():
-            expanded = expanded.replace(f"${var}", val)
+        env = dict(os.environ)
+        for var, val in sorted(self._status_env.items(), key=lambda kv: -len(kv[0])):
+            if _PLAIN.fullmatch(val):
+                expanded = expanded.replace(f"${var}", val)
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var):
+                env[var] = val
 
-        output = run_cmd(expanded, timeout=SENSOR_CMD_TIMEOUT)
+        output = run_cmd(expanded, env=env, timeout=SENSOR_CMD_TIMEOUT)
 
         lines = output.split("\n")
         value = lines[0] if lines else ""
         attrs = {"lines": lines[1:]} if len(lines) > 1 else {}
 
-        self._status_env[key] = value
+        self._status_env[key] = value.replace("\0", "")
 
         suffix = cfg.get("suffix") or _DEFAULT_SUFFIXES.get(key, "")
         self.publish(f"{self.base_topic}/{key}", value + suffix if value else value)
         self.publish(f"{self.base_topic}/{key}_attributes", json.dumps(attrs))
 
     def refresh_status_command(self, key):
-        cfg = self.commands_status.get(key)
-        if not isinstance(cfg, dict) or not cfg.get("enabled", False) or not cfg.get("cmd"):
+        cfg = self._active_status_commands().get(key)
+        if not cfg or not cfg.get("cmd"):
             return False
-        self._status_last_run[key] = time.time()
         self._run_status_command(key, cfg)
         return True

@@ -1,16 +1,11 @@
-import time
-from collections import deque
 from modules.network import NetworkMonitor
+
+from .shared import number, run_every
 
 
 class NetworkMixin:
     def init_network(self):
-        self.net_monitors = {}
         self.net_samples = {}
-
-        self._sampling_interval = float(self.config.get("device", {}).get("sampling_interval", 1.0))
-
-        self.net_sample_buffers = {}
 
         self._ha_metric_names = {
             "rx_mbps": "in",
@@ -29,27 +24,21 @@ class NetworkMixin:
         return f"{iface} {metric}"
 
     def register_network(self):
-        for n in self.config.get("network", []):
+        interfaces = self.config.get("network") or []
+        for n in interfaces:
             iface = n["iface"]
             base = f"{self.base_topic}/network_{iface}"
-
-            metrics = {
-                "rx_mbps": "Mbit/s",
-                "tx_mbps": "Mbit/s",
-                "combined_mbps": "Mbit/s",
-            }
-
-            for key, unit in metrics.items():
+            for key in self._ha_metric_names:
                 self._sensor_discovery(
                     f"net_{iface}_{key}",
                     self._ha_iface_friendly_name(iface, key),
                     f"{base}/{key}",
-                    unit=unit,
+                    unit="Mbit/s",
                     icon="mdi:lan",
                     state_class="measurement"
                 )
 
-        if not self.config.get("network"):
+        if not interfaces:
             return
 
         self._sensor_discovery(
@@ -79,63 +68,26 @@ class NetworkMixin:
 
     def network_loop(self, net_cfg):
         iface = net_cfg["iface"]
-        interval = net_cfg.get("update_interval", 5)
-        decimals = int(net_cfg.get("accuracy_decimals", 2))
-        mon = NetworkMonitor(iface)
+        decimals = int(number(net_cfg.get("accuracy_decimals"), 2))
         base = f"{self.base_topic}/network_{iface}"
+        monitor = NetworkMonitor(iface)
 
-        self.net_sample_buffers[iface] = deque(maxlen=100)
+        def poll():
+            rx, tx = monitor.sample() or (0.0, 0.0)
+            self.net_samples[iface] = (rx, tx)
+            self.publish(f"{base}/rx_mbps", round(rx, decimals))
+            self.publish(f"{base}/tx_mbps", round(tx, decimals))
+            self.publish(f"{base}/combined_mbps", round(rx + tx, decimals))
+            self.update_global_network_totals()
 
-        self.net_monitors[iface] = mon
-
-        mon.sample()
-
-        sample_interval = max(self._sampling_interval, interval / 10.0)
-
-        last_publish = time.time()
-        last_sample = 0
-
-        while not self._stop_event.is_set():
-            now = time.time()
-
-            if now - last_sample >= sample_interval:
-                last_sample = now
-                data = mon.sample()
-
-                self.net_sample_buffers[iface].append((data["rx_mbps"], data["tx_mbps"]))
-
-                if now - last_publish >= interval:
-                    last_publish = now
-
-                    if self.net_sample_buffers[iface]:
-                        avg_rx = sum(s[0] for s in self.net_sample_buffers[iface]) / len(self.net_sample_buffers[iface])
-                        avg_tx = sum(s[1] for s in self.net_sample_buffers[iface]) / len(self.net_sample_buffers[iface])
-                        avg_combined = avg_rx + avg_tx
-
-                        self.net_samples[iface] = {
-                            "rx_mbps": round(avg_rx, decimals),
-                            "tx_mbps": round(avg_tx, decimals),
-                            "combined_mbps": round(avg_combined, decimals)
-                        }
-
-                        self.publish(f"{base}/rx_mbps", round(avg_rx, decimals))
-                        self.publish(f"{base}/tx_mbps", round(avg_tx, decimals))
-                        self.publish(f"{base}/combined_mbps", round(avg_combined, decimals))
-
-                        self.net_sample_buffers[iface].clear()
-
-                    self.update_global_network_totals()
-
-            self._stop_event.wait(timeout=0.5)
+        monitor.sample()
+        self._stop_event.wait(timeout=2)
+        run_every(self._stop_event, [(number(net_cfg.get("update_interval"), 5), poll)])
 
     def update_global_network_totals(self):
-        total_rx = 0.0
-        total_tx = 0.0
-
-        for sample in self.net_samples.values():
-            total_rx += sample["rx_mbps"]
-            total_tx += sample["tx_mbps"]
-
+        samples = list(self.net_samples.values())
+        total_rx = sum(rx for rx, _tx in samples)
+        total_tx = sum(tx for _rx, tx in samples)
         self.publish(f"{self.base_topic}/network_in_mbps", round(total_rx, 2))
         self.publish(f"{self.base_topic}/network_out_mbps", round(total_tx, 2))
         self.publish(f"{self.base_topic}/network_in_out", round(total_rx + total_tx, 2))
